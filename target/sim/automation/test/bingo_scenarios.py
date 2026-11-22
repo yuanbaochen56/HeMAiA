@@ -560,7 +560,8 @@ for _suffix, _base, _after in (
     SCENARIOS["gemm_large_" + _suffix] = dict(
         _scene, image_flags=_scene["image_flags"] + " -DBINGO_GEMM_LARGE",
         extra_flags="-DBINGO_WD_FAULT_AFTER_KERNEL=1" if _after else "",
-        gemm_output_bytes=16384, desc="Large two-cluster stacked GEMM: " + _suffix,
+        expect_core_types={0: 1, 1: 2, 2: 0}, gemm_output_bytes=16384,
+        desc="Large two-cluster stacked GEMM: " + _suffix,
     )
 
 T1_FAMILIES = {

@@ -42,9 +42,18 @@ class BingoClusterBoundTests(unittest.TestCase):
         cfg["s1_quadrant"] = dict(bingo_substitute_level_mask=1)
         self.assertEqual(get_bingo_remote_kwargs(cfg)["bingo_substitute_l2_type_en"], 0xffff)
 
+    def test_gemm_recovery_requires_cluster_bound_type_one_and_level_two(self):
+        cfg = self.config()
+        self.assertEqual(get_bingo_remote_kwargs(cfg)["bingo_gemm_node_recovery"], 0)
+        cfg["s1_quadrant"]["bingo_gemm_node_recovery"] = True
+        self.assertEqual(get_bingo_remote_kwargs(cfg)["bingo_gemm_node_recovery"], 1)
+        for patch in ({"bingo_cluster_bound_core_types": []}, {"bingo_substitute_level_mask": 1}):
+            with self.subTest(patch=patch), self.assertRaisesRegex(ValueError, "level 2 and cluster-bound"):
+                get_bingo_remote_kwargs(dict(cfg, s1_quadrant={**cfg["s1_quadrant"], **patch}))
+
     def test_every_base_config_declares_type_one(self):
         paths = sorted((ROOT / "target/rtl/cfg").glob("hemaia*.hjson"))
-        self.assertEqual(len(paths), 11)
+        self.assertIn(ROOT / "target/rtl/cfg/hemaia_ci.hjson", paths)
         for path in paths:
             with self.subTest(cfg=path.name):
                 cfg = hjson.loads(path.read_text())

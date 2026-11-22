@@ -30,6 +30,7 @@
     for core, t in enumerate(ids):
       bingo_type_terms.append(f"((cluster) == {cl} && (core) == {core}) ? {t} :")
 %>\
+#define BINGO_GEMM_NODE_RECOVERY        ${bingo_gemm_node_recovery}
 #define BINGO_NR_CORE_TYPES            ${bingo_nr_core_types}
 #define BINGO_CORE_TYPE_ID(cluster, core) (${" ".join(bingo_type_terms)} 0)
 

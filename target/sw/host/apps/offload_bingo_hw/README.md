@@ -58,6 +58,29 @@ dependency graph comment block.
 - **dma_read_from_chip00_4chiplet_1cluster**: Cross-chiplet DMA read test. The workload first loads four input chunks from the memory chip into the local L3 memories of chiplets `00`, `01`, `10`, and `11`. After each chiplet verifies its local chunk, chiplet `00` issues xDMA reads that pull the chunks from chiplets `01`, `10`, and `11` into chiplet `00` L3, then checks the received data against the golden buffers.
 - **dma_write_from_other_chip_4chiplet_1cluster**: Cross-chiplet DMA write test. The workload first loads and verifies one local L3 input chunk on each chiplet from the memory chip. Then chiplets `01`, `10`, and `11` each issue xDMA writes that push their local chunks into receive buffers in chiplet `00` L3, where chiplet `00` validates the received data.
 
+### Recovering the cluster-0 stacked GEMMs
+
+`gemm_stacked_2cluster` registers the two cluster-0 parents when built with
+`-DBINGO_GEMM_RECOVERY=copy` or `-DBINGO_GEMM_RECOVERY=forward`. Select
+`bingo_gemm_node_recovery: true`, level 2 and cluster-bound type 1 in
+`s1_quadrant`. A watchdog fence can then send the two GEMMs through cluster 1's
+DMA and VersaCore using separate L1 scratch. Forwarding keeps the private first
+result there if the producer actually recovered on that cluster. The host checks
+the entire D2 of each cluster against a different golden output.
+
+The watchdog driver builds the configuration and injects each fault on cluster 0,
+core 0. Run from the HeMAiA root with the two branch checkouts available.
+
+```bash
+python3 target/sim/automation/test/3_start_bingo_watchdog_sim.py \
+  --bingo-repo ../bingo --scenario gemm_nodes_healthy gemm_nodes_copy \
+  gemm_nodes_forward gemm_nodes_second gemm_nodes_after_compute
+```
+
+The last scene stalls after the original GEMM has written D1 and before its
+done. The checker verifies physical dispatch and completion of each child,
+logical parent retirement, and both golden outputs.
+
 ## Build Command
 ```bash
 make single-sw HOST_APP_TYPE=offload_bingo_hw CHIP_TYPE=single_chip WORKLOAD=gemm_double_buffer_1cluster DEV_APP=snax-bingo-offload

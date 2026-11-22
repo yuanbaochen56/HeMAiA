@@ -329,6 +329,11 @@
                     "minimum": 0,
                     "maximum": 3
                 },
+                "bingo_gemm_node_recovery": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Recover a registered pair of cluster-local GEMMs using DMA and GEMM children."
+                },
                 "bingo_cluster_bound_core_types": {
                     "type": "array",
                     "description": "Bingo core types whose tasks must stay in their assigned cluster. These types have level-2 substitution disabled and cannot have a level-3 target. Must be explicitly declared when level 2 is enabled.",

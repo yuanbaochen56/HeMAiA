@@ -61,6 +61,7 @@
 !/test/2_start_tapeout_sim.py
 !/test/3_start_bingo_watchdog_sim.py
 !/test/bingo_recovery_metrics.py
+!/test/bingo_gemm_nodes_check.py
 !/test/bingo_sweep.py
 !/test/bingo_p8.py
 !/test/test_bingo_p8.py

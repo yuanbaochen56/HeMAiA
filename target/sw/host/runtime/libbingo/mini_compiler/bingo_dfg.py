@@ -31,6 +31,7 @@ from bingo_utils import DiGraphWrapper
 from bingo_node import BingoNode
 from bingo_sdc import DmrSupport
 from bingo_fence_fb import fence_fb_types
+from bingo_gemm_recovery import GemmRecoveryPair
 import bingo_cost
 from bingo_mem_handle import BingoMemAlloc, BingoMemAllocView, BingoMemSymbol, BingoMemFixedAddr
 from bingo_kernel_args import (
@@ -232,8 +233,20 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
         self._auto_host_fallback_types: set[tuple[int, int]] = set()
         self._auto_host_fallback_report: list[dict] = []
         self._init_dmr()
+        self._gemm_recovery = None
         self.allow_unsafe_replay = allow_unsafe_replay
         self._unsafe_replay_warned: set[BingoNode] = set()
+
+    def register_gemm_recovery_pair(self, first, second, *, spare_cluster, spare_core, dma_core, tile_shape, forward=False):
+        """Register two stacked GEMMs. Forwarding declares their intermediate private to this offload."""
+        if self._gemm_recovery is not None:
+            raise ValueError("Hardware has one GEMM recovery pair per chip")
+        self._gemm_recovery = GemmRecoveryPair(first, second, spare_cluster, spare_core, dma_core,
+                                               tuple(tile_shape), forward)
+
+    def _device_table_nodes(self):
+        children = self._gemm_recovery.children if self._gemm_recovery else []
+        return sorted([*self.node_list, *children], key=lambda node: node.node_id)
 
     def _node_no_replay(self, node: BingoNode) -> bool:
         """Resolve opt-in/automatic protection without changing the node's override."""
@@ -2378,10 +2391,8 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
     
     def bingo_emit_task_id_mapping_lists(self, target_chiplet_id: int = None) -> str:
         """Emit the mapping lists from global task id to dev/host task id."""
-        all_nodes = self.node_list
+        all_nodes = self._device_table_nodes()
         num_nodes = len(all_nodes)
-        # Sort the nodes by node id
-        all_nodes.sort(key=lambda x: x.node_id)
         
         mapping_str = ""
         chiplets_to_process = [target_chiplet_id] if target_chiplet_id is not None else self.chiplet_ids
@@ -2705,7 +2716,7 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
 
     def _emit_task_desc_and_mappings(self, f, chiplet_id):
         """Emit task description and ID mapping lists."""
-        f.write(f"        uint32_t num_total_tasks = {len(self.node_list)};\n")
+        f.write(f"        uint32_t num_total_tasks = {len(self._device_table_nodes())};\n")
         f.write("        // Task Description List\n")
         task_desc_str = self.bingo_emit_task_desc_list(chiplet_id)
         indented_task_desc = "\n".join(["        " + line for line in task_desc_str.splitlines()])
@@ -2910,6 +2921,8 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
         if self.task_time:
             self._emit_task_time_launch(f, chiplet_id)
 
+        if self._gemm_recovery:
+            self._gemm_recovery.emit_configuration(f, self.num_cores_per_cluster)
         f.write(f"        bingo_hw_scheduler_init((uint64_t)(uintptr_t)device_arg_list_chip_{chiplet_id:02x},\n")
         f.write(f"                                (uint64_t)(uintptr_t)device_kernel_list_chip_{chiplet_id:02x},\n")
         f.write(f"                                num_dev_tasks_chip_{chiplet_id:02x},\n")
@@ -2963,7 +2976,9 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
         """Emit the offload_hw_bingo.h file with kernel_execution logic."""
         
         # 1. Collect Handles
-        sorted_nodes = sorted(self.node_list, key=lambda n: n.node_id)
+        if self._gemm_recovery:
+            self._gemm_recovery.assign_ids(max(node.node_id for node in self.node_list) + 1)
+        sorted_nodes = self._device_table_nodes()
         sorted_handles, handle_name_map = self._collect_memory_handles(sorted_nodes)
         self._validate_kernel_core_assignments(sorted_nodes)
         self._validate_memory_handles(sorted_handles)
@@ -3020,6 +3035,8 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
         # 1. Transformations
         self._expand_dmr()
         self._expand_host_fallbacks()
+        if self._gemm_recovery:
+            self._gemm_recovery.prepare(self)
         # Add Entry Node
         self.bingo_transform_dfg_add_entry_node()
         # Add Exit Nodes

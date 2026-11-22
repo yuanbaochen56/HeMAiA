@@ -944,7 +944,11 @@ def get_bingo_remote_kwargs(occamy_cfg):
         chip = targets[core_type]
         target_entries.append(f"{{1'b1, {chip_id_width}'d{chip}}}" if chip is not None
                               else f"{{1'b0, {chip_id_width}'d0}}")
+    gemm_recovery = quad.get("bingo_gemm_node_recovery", False)
+    if gemm_recovery and ((level_mask & 2) == 0 or 1 not in cluster_bound_types):
+        raise ValueError("GEMM node recovery requires level 2 and cluster-bound type 1")
     return {
+        "bingo_gemm_node_recovery": int(gemm_recovery),
         "bingo_substitute_level_mask": level_mask,
         "bingo_substitute_l2_type_en": l2_type_en,
         "bingo_import_substitute_level_mask": import_mask,
@@ -1261,6 +1265,7 @@ def get_cheader_kwargs(occamy_cfg, cluster_generators, name):
         # the host can program the CERF degradation table per type
         "bingo_core_type_ids": get_bingo_core_type_ids(cluster_generators),
         "bingo_nr_core_types": 1 << BINGO_CORE_TYPE_ID_WIDTH,
+        "bingo_gemm_node_recovery": int(occamy_cfg["s1_quadrant"].get("bingo_gemm_node_recovery", False)),
         "acc_reset_channel": acc_reset_channel,
     }
     return cheader_kwargs

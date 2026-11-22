@@ -85,7 +85,8 @@ class AdaptiveConfigurationTests(unittest.TestCase):
         self.assertLess(reg.index('name: "BINGO_HOST_READY_PENDING"'), reg.index('name: "BINGO_WD_ADAPT"'))
         self.assertIn('bits: "31:12", name: "FLOOR", resval: "0"', reg)
         template = (ROOT / "hw/occamy/occamy_quad_ctrl.sv.tpl").read_text()
-        self.assertIn(".wd_adapt_i", template)
+        self.assertIn(".wd_risk_csr_i", template)
+        self.assertRegex(template, r"wd_adapt:\s+bingo_wd_adapt")
         self.assertIn(".bingo_hw_manager_wd_adapt_o", template)
         self.assertIn("quad_ctrl_bingo_wd_adapt_addr", (
             ROOT / "target/sw/shared/platform/template/occamy_memory_map.h.tpl").read_text())

@@ -910,6 +910,11 @@ static uint32_t bingo_task_time_budget(uint32_t budget, uint32_t floor_off) {
 }
 #endif
 
+#if BINGO_GEMM_NODE_RECOVERY
+static uint32_t gemm_slots, gemm_first, gemm_second;
+static void bingo_gemm_recovery_install(void);
+#endif
+
 // The task will be initialized directly on a .h file generated from the mini compiler
 // So the whole scheduling process will be handled by the hardware scheduler
 // The host-side work is just in the beginning to write the task_list_ptr and #num_tasks to the quad ctrl reg
@@ -917,6 +922,9 @@ static uint32_t bingo_task_time_budget(uint32_t budget, uint32_t floor_off) {
 // The Host core will also hooked with th ARA core for the simd
 // So its work is just to read the ready queue and write to the done queue when the simd is done
 void bingo_hw_scheduler_init(uint64_t dev_arg_base_addr, uint64_t dev_kernel_base_addr, uint32_t num_dev_tasks, uint64_t global_task_id_to_dev_task_id_base_addr, uint32_t num_total_tasks, uint64_t bingo_hw_scheduler_task_desc_list_base, uint32_t bingo_hw_scheduler_num_task_desc){
+#if BINGO_GEMM_NODE_RECOVERY
+    bingo_gemm_recovery_install();
+#endif
     // We need to set the soc_ctrl_kernel_tab_scratch_addr(3) to 2 to indicate we are using the HW scheduler
     // See target/sw/device/runtime/src/bingo.h for details
     writew(2, (uintptr_t)chiplet_addr_transform((uint64_t)soc_ctrl_kernel_tab_scratch_addr(3)));
@@ -1226,6 +1234,28 @@ void bingo_wd_budget_set(uint32_t ctrl) {
     writew(ctrl & 0xfffff0ffu, (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_wd_budget_addr()));
     asm volatile("fence" ::: "memory");
 }
+#if BINGO_GEMM_NODE_RECOVERY
+void bingo_gemm_recovery_set(uint32_t slots, uint32_t first, uint32_t second) {
+    gemm_slots = slots;
+    gemm_first = first;
+    gemm_second = second;
+}
+
+// Consume the configuration before the first task descriptor can be fetched.
+static void bingo_gemm_recovery_install(void) {
+    uint32_t slots = gemm_slots;
+#if BINGO_TEST_CFG && defined(BINGO_GEMM_RECOVERY_TEST)
+    if (bingo_test_cfg_user(0) & 1u) slots &= ~(1u << 30);  // require full copies
+#endif
+    writew(0, chiplet_addr_transform(quad_ctrl_bingo_gemm_slots_addr()));
+    writew(gemm_first, chiplet_addr_transform(quad_ctrl_bingo_gemm_first_addr()));
+    writew(gemm_second, chiplet_addr_transform(quad_ctrl_bingo_gemm_second_addr()));
+    asm volatile("fence iorw, iorw" ::: "memory");
+    writew(slots, chiplet_addr_transform(quad_ctrl_bingo_gemm_slots_addr()));
+    gemm_slots = 0;
+}
+#endif
+
 void bingo_sub_spare_set(uint32_t cluster_mask) {
     writew(cluster_mask, (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_sub_spare_addr()));
     asm volatile("fence" ::: "memory");

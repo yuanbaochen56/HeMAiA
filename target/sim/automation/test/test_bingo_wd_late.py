@@ -125,7 +125,8 @@ class PredictiveConfigurationTests(unittest.TestCase):
                       'bits: "31:12", name: "LFLOOR"'):
             self.assertIn(field, body)
         template = (ROOT / "hw/occamy/occamy_quad_ctrl.sv.tpl").read_text()
-        self.assertIn(".bingo_hw_manager_wd_late_i", template)
+        self.assertIn(".wd_risk_csr_i", template)
+        self.assertRegex(template, r"wd_late:\s+bingo_wd_late")
         self.assertIn(".bingo_hw_manager_wd_late_o", template)
         device = (ROOT / "target/sw/device/runtime/src/bingo.h").read_text()
         self.assertIn("#ifdef BINGO_WD_LATE\n                       && cur_global_task_id >= fault_pre_stall_from\n#endif", device)

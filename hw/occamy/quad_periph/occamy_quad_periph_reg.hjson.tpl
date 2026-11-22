@@ -761,5 +761,20 @@
         { bits: "31:0", name: "PARTITION", resval: "0xffffffff", desc: "Bits [4c+3:4c]: the partitions of cluster c." }
       ]
     },
+    { name: "BINGO_GEMM_SLOTS",
+      desc: "Enable (31), forward private D1 (30), spare DMA (23:16), spare GEMM (15:8), home GEMM (7:0).",
+      swaccess: "rw", hwaccess: "hro",
+      fields: [{ bits: "31:0", name: "VALUE", resval: "0", desc: "Enable, forwarding policy and the three physical slots." }]
+    },
+    { name: "BINGO_GEMM_FIRST",
+      desc: "First parent GID (11:0) and first of four child GIDs (27:16).",
+      swaccess: "rw", hwaccess: "hro",
+      fields: [{ bits: "31:0", name: "VALUE", resval: "0", desc: "First parent and child GIDs." }]
+    },
+    { name: "BINGO_GEMM_SECOND",
+      desc: "Second parent GID (11:0) and first of four child GIDs (27:16).",
+      swaccess: "rw", hwaccess: "hro",
+      fields: [{ bits: "31:0", name: "VALUE", resval: "0", desc: "Second parent and child GIDs." }]
+    },
   ]
 }

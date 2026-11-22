@@ -42,7 +42,7 @@ def emit_header_file(**cfg):
     return "\n\n".join(out)
 
 
-def emit_stacked_gemm_data(**cfg):
+def emit_stacked_gemm_data(vector_prefix="", **cfg):
     data = []
 
     # --------------------------------------------------
@@ -139,16 +139,16 @@ def emit_stacked_gemm_data(**cfg):
     # --------------------------------------------------
     # Emit L3 symbols (flat)
     # --------------------------------------------------
-    data += [
-        format_vector_definition("int8_t",  "A1", A1.reshape(-1)),
-        format_vector_definition("int8_t",  "B1", B1.reshape(-1)),
-        format_vector_definition("int8_t",  "B2", B2.reshape(-1)),
-        format_vector_definition("int32_t", "D1", D1.reshape(-1)),
-        format_vector_definition("int8_t", "D1_int8", D1_int8.reshape(-1)),
-        format_vector_definition("int32_t", "D2", D2.reshape(-1)),
+    vectors = [
+        format_vector_definition("int8_t",  vector_prefix + "A1", A1.reshape(-1)),
+        format_vector_definition("int8_t",  vector_prefix + "B1", B1.reshape(-1)),
+        format_vector_definition("int8_t",  vector_prefix + "B2", B2.reshape(-1)),
+        format_vector_definition("int32_t", vector_prefix + "D1", D1.reshape(-1)),
+        format_vector_definition("int8_t", vector_prefix + "D1_int8", D1_int8.reshape(-1)),
+        format_vector_definition("int32_t", vector_prefix + "D2", D2.reshape(-1)),
     ]
 
-    return data
+    return vectors if vector_prefix else data + vectors
 
 
 def main():

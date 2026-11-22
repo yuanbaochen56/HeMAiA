@@ -523,6 +523,29 @@ SCENARIOS: Dict[str, dict] = {
     ),
 }
 
+# Replay and remap of cluster-bound type 1. The scenes use the same SW image.
+for _name, _gid, _copy, _phases in (
+    ("gemm_nodes_healthy", None, False, []),
+    ("gemm_nodes_copy", 3, True, [(p, s) for p in (3, 4) for s in range(4)]),
+    ("gemm_nodes_forward", 3, False, [(3, 0), (3, 1), (3, 2), (4, 1), (4, 2), (4, 3)]),
+    ("gemm_nodes_second", 4, False, [(4, s) for s in range(4)]),
+):
+    SCENARIOS[_name] = dict(
+        desc="Stacked GEMMs with compiler-registered DMA and GEMM recovery children",
+        cfg=HEMAIA_CI_CFG, timeout_cycles=TIGHT_TIMEOUT_CYCLES, confirm_timeout_cycles=CONFIRM_TIMEOUT_CYCLES,
+        extra_cfg={**L2_CFG_KEYS, "bingo_gemm_node_recovery": "true"}, cfg_suffix="_gemm_nodes",
+        workload="gemm_stacked_2cluster", t1=True, dispatch_log=True, t1_user=[int(_copy), 0, 0, 0],
+        image_flags="-DBINGO_GEMM_RECOVERY=forward -DBINGO_GEMM_RECOVERY_TEST",
+        fault_stall_cycles=0 if _gid is not None else None, victim=(0, 0, 0), fault_gid=_gid,
+        expect_fence=_gid is not None, expect_replay_stuck=False, expect_eoc=True,
+        gemm_phases=_phases, sim_timeout_s=3600,
+    )
+
+SCENARIOS["gemm_nodes_after_compute"] = dict(
+    SCENARIOS["gemm_nodes_forward"], extra_flags="-DBINGO_WD_FAULT_AFTER_KERNEL=1",
+    desc="Cluster 0 writes D1 and hangs before done; cluster 1 re-executes the logical GEMM",
+)
+
 T1_FAMILIES = {
     "F1": ("tch0", "t18", "t19", "t40", "t41", "t42"),
     "F2": ("t43", "t44"),

@@ -28,7 +28,7 @@ ROOT_DIR = os.path.normpath(os.path.join(current_dir, "../../../../../../../../"
 sys.path.append(f"{ROOT_DIR}/target/sw/host/runtime/libbingo/mini_compiler")
 # The data of gemm_stacked_1cluster (same generator, same seed)
 sys.path.append(os.path.join(WORKLOADS_DIR, "gemm_stacked_1cluster"))
-from gemm_datagen import emit_header_file, infer_stacked_gemm2_dims  # noqa: E402
+from gemm_datagen import emit_header_file, emit_stacked_gemm_data, infer_stacked_gemm2_dims  # noqa: E402
 
 from bingo_dfg import BingoDFG  # noqa: E402
 from bingo_platform import guard_cluster_count, parse_platform_cfg  # noqa: E402
@@ -54,6 +54,8 @@ def get_args():
     parser.add_argument("--data_h", type=pathlib.Path, default=None)
     parser.add_argument("--overlap", type=int, choices=(0, 1), default=0,
                         help="1: no Gemm_D1 -> Load_B2 edge (Load_B2 may overlap Gemm_D1)")
+    parser.add_argument("--recovery", choices=("off", "copy", "forward"), default="off",
+                        help="Recover cluster 0 GEMMs on cluster 1, optionally keeping private D1 there")
     return parser.parse_args()
 
 
@@ -111,15 +113,17 @@ def gemm(c, name, params, a, b, d, m, k, n):
             transpose_B=params["transposeB"], accumPrevC=params["accumPrevC"]))
 
 
-def create_dfg(params, h, platform, overlap):
+def create_dfg(params, h, platform, overlap, recovery="off"):
     dfg = BingoDFG(num_chiplets=platform["num_chiplets"],
                    num_clusters_per_chiplet=platform["num_clusters_per_chiplet"],
                    num_cores_per_cluster=platform["num_cores_per_cluster"],
                    is_host_as_acc=True, chiplet_ids=platform["chiplet_ids"])
     for c in range(params["num_clusters"]):
-        load_a1 = copy(c, "Load_A1", h["A1"], h[f"A1_l1_{c}"], params["A1_size"])
-        load_b1 = copy(c, "Load_B1", h["B1"], h[f"B1_l1_{c}"], params["B1_size"])
-        load_b2 = copy(c, "Load_B2", h["B2"], h[f"B2_l1_{c}"], params["B2_size"])
+        inputs = ({name: BingoMemSymbol("cluster1_" + name) for name in ("A1", "B1", "B2")}
+                  if recovery != "off" and c == 1 else h)
+        load_a1 = copy(c, "Load_A1", inputs["A1"], h[f"A1_l1_{c}"], params["A1_size"])
+        load_b1 = copy(c, "Load_B1", inputs["B1"], h[f"B1_l1_{c}"], params["B1_size"])
+        load_b2 = copy(c, "Load_B2", inputs["B2"], h[f"B2_l1_{c}"], params["B2_size"])
         gemm_d1 = gemm(c, "Gemm_D1", params, h[f"A1_l1_{c}"], h[f"B1_l1_{c}"], h[f"D1_l1_{c}"],
                        params["M1"], params["K1"], params["N1"])
         # D1 is the A input of the second GEMM (gemm_stacked_1cluster)
@@ -135,17 +139,23 @@ def create_dfg(params, h, platform, overlap):
         dfg.add_edge(gemm_d1, gemm_d2)
         dfg.add_edge(load_b2, gemm_d2)
         dfg.add_edge(gemm_d2, store_d2)
+        if c == 0 and recovery != "off":
+            dfg.register_gemm_recovery_pair(gemm_d1, gemm_d2, spare_cluster=1,
+                                            spare_core=GEMM_CORE_ID, dma_core=DMA_CORE_ID,
+                                            tile_shape=(params["meshRow"], params["tileSize"], params["meshCol"]),
+                                            forward=recovery == "forward")
     return dfg
 
 
-def post_check(params):
+def post_check(params, recovery="off"):
     """The host checks the whole D2 of every cluster against the golden D2."""
     code = ["uint32_t __gemm_errors = 0;",
-            "const volatile uint8_t *__golden = (const volatile uint8_t *)(uintptr_t)"
-            "chiplet_addr_transform((uint64_t)(uintptr_t)D2);",
             'asm volatile("fence" ::: "memory");']
     for c in range(params["num_clusters"]):
+        golden = "cluster1_D2" if c == 1 and recovery != "off" else "D2"
         code += ["{",
+                 "    const volatile uint8_t *__golden = (const volatile uint8_t *)(uintptr_t)"
+                 f"chiplet_addr_transform((uint64_t)(uintptr_t){golden});",
                  "    uint32_t errors = 0;",
                  f"    const volatile uint8_t *output = (const volatile uint8_t *)(uintptr_t)ptr_D2_l3_{c};",
                  f"    for (uint32_t i = 0; i < {params['D2_size']}u; ++i) errors += output[i] != __golden[i];",
@@ -161,16 +171,21 @@ def main():
     args = get_args()
     os.makedirs(args.output_dir, exist_ok=True)
     params, merged = define_workload_params(args.cfg, args.hwcfg)
+    if args.data_h is None and args.recovery != "off":
+        args.data_h = pathlib.Path(args.output_dir) / "gemm_data.h"
     if args.data_h is not None:
-        args.data_h.write_text(emit_header_file(**merged))
+        data = emit_header_file(**merged)
+        if args.recovery != "off":
+            data += "\n" + "\n".join(emit_stacked_gemm_data(vector_prefix="cluster1_", **merged))
+        args.data_h.write_text(data)
     platform = parse_platform_cfg(args.platformcfg)
     if not guard_cluster_count(merged, platform, args.output_dir, args.output_offload_file_name):
         return
-    dfg = create_dfg(params, define_memory_handles(params), platform, args.overlap)
+    dfg = create_dfg(params, define_memory_handles(params), platform, args.overlap, args.recovery)
     dfg.bingo_compile_dfg(APP_NAME + (" (overlap)" if args.overlap else ""), args.output_dir,
                           args.output_offload_file_name,
                           extra_include_header_list=[args.data_h.name if args.data_h else "gemm_data.h"],
-                          post_execute_code=post_check(params))
+                          post_execute_code=post_check(params, args.recovery))
 
 
 if __name__ == "__main__":

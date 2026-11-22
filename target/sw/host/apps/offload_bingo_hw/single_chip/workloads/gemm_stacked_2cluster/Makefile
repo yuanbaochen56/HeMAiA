@@ -9,6 +9,8 @@
 #   -DBINGO_GEMM_OVERLAP=1   leave out the Gemm_D1 -> Load_B2 edge, so Load_B2
 #                            overlaps Gemm_D1 (the default graph has the edge)
 
+#   -DBINGO_GEMM_RECOVERY=copy|forward   register the cluster-0 pair for hardware recovery
+#                                      and give cluster 1 a distinct data set
 # Usage of absolute paths is required to externally include this Makefile
 MK_DIR   := $(dir $(realpath $(lastword $(MAKEFILE_LIST))))
 HOST_APP_TYPE = offload_bingo_hw
@@ -27,21 +29,24 @@ BENDER   = bender
 SNITCH_ROOT = $(shell $(BENDER) path snitch_cluster)
 PLATFORM_H = $(MK_DIR)/../../../../../../../../target/sw/shared/platform/generated/occamy.h
 GEMM_OVERLAP = $(or $(patsubst -DBINGO_GEMM_OVERLAP=%,%,$(filter -DBINGO_GEMM_OVERLAP=%,$(USER_FLAGS))),0)
+GEMM_RECOVERY = $(or $(patsubst -DBINGO_GEMM_RECOVERY=%,%,$(filter -DBINGO_GEMM_RECOVERY=%,$(USER_FLAGS))),off)
 GEMM_CONFIG = $(MK_DIR)/build/gemm_config
+GEMM_COMPILER = $(MK_DIR)/../../../../../../../../target/sw/host/runtime/libbingo/mini_compiler
 
 # GEMM_CONFIG re-runs the generator when the overlap flag changes.
-$(DATA_H) $(OFFLOAD_H): $(MK_DIR)/main_bingo.py $(DATA_CFG) $(PLATFORM_H) $(GEMM_CONFIG)
+$(DATA_H) $(OFFLOAD_H): $(MK_DIR)/main_bingo.py $(DATA_CFG) $(PLATFORM_H) $(GEMM_CONFIG) \
+    $(MK_DIR)/../gemm_stacked_1cluster/gemm_datagen.py $(GEMM_COMPILER)/bingo_dfg.py $(GEMM_COMPILER)/bingo_gemm_recovery.py
 	python3 $(MK_DIR)/main_bingo.py \
 		--output_dir $(MK_DIR) \
 		--data_h $(DATA_H) \
 		-c $(DATA_CFG) \
 		--hwcfg $(SNITCH_ROOT)/target/snitch_cluster/cfg/snax_versacore_to_cluster.hjson \
 		--platformcfg $(PLATFORM_H) \
-		--overlap $(GEMM_OVERLAP)
+		--overlap $(GEMM_OVERLAP) --recovery $(GEMM_RECOVERY)
 
 $(GEMM_CONFIG): FORCE_GEMM_CONFIG
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(GEMM_OVERLAP)' | cmp -s - $@ || printf '%s\n' '$(GEMM_OVERLAP)' > $@
+	@printf '%s\n' '$(GEMM_OVERLAP) $(GEMM_RECOVERY)' | cmp -s - $@ || printf '%s\n' '$(GEMM_OVERLAP) $(GEMM_RECOVERY)' > $@
 .PHONY: FORCE_GEMM_CONFIG
 FORCE_GEMM_CONFIG:
 

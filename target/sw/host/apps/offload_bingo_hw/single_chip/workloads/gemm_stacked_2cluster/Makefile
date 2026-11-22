@@ -11,6 +11,7 @@
 
 #   -DBINGO_GEMM_RECOVERY=copy|forward   register the cluster-0 pair for hardware recovery
 #                                      and give cluster 1 a distinct data set
+#   -DBINGO_GEMM_LARGE        use the 128x512x128 then 128x128x32 workload
 # Usage of absolute paths is required to externally include this Makefile
 MK_DIR   := $(dir $(realpath $(lastword $(MAKEFILE_LIST))))
 HOST_APP_TYPE = offload_bingo_hw
@@ -22,7 +23,7 @@ BINGO_HOST ?= 1 # True to include the bingo runtime
 INCL_DEVICE_BINARY ?= 1 # True to include the device binary
 
 # DATA
-DATA_CFG ?= $(MK_DIR)/params.hjson
+DATA_CFG ?= $(MK_DIR)/$(if $(filter -DBINGO_GEMM_LARGE,$(USER_FLAGS)),params_large.hjson,params.hjson)
 DATA_H = $(MK_DIR)/gemm_data.h
 OFFLOAD_H = $(MK_DIR)/offload_bingo_hw.h
 BENDER   = bender
@@ -33,7 +34,7 @@ GEMM_RECOVERY = $(or $(patsubst -DBINGO_GEMM_RECOVERY=%,%,$(filter -DBINGO_GEMM_
 GEMM_CONFIG = $(MK_DIR)/build/gemm_config
 GEMM_COMPILER = $(MK_DIR)/../../../../../../../../target/sw/host/runtime/libbingo/mini_compiler
 
-# GEMM_CONFIG re-runs the generator when the overlap flag changes.
+# Regenerate when switching between graph policies or parameter files.
 $(DATA_H) $(OFFLOAD_H): $(MK_DIR)/main_bingo.py $(DATA_CFG) $(PLATFORM_H) $(GEMM_CONFIG) \
     $(MK_DIR)/../gemm_stacked_1cluster/gemm_datagen.py $(GEMM_COMPILER)/bingo_dfg.py $(GEMM_COMPILER)/bingo_gemm_recovery.py
 	python3 $(MK_DIR)/main_bingo.py \
@@ -46,7 +47,7 @@ $(DATA_H) $(OFFLOAD_H): $(MK_DIR)/main_bingo.py $(DATA_CFG) $(PLATFORM_H) $(GEMM
 
 $(GEMM_CONFIG): FORCE_GEMM_CONFIG
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(GEMM_OVERLAP) $(GEMM_RECOVERY)' | cmp -s - $@ || printf '%s\n' '$(GEMM_OVERLAP) $(GEMM_RECOVERY)' > $@
+	@printf '%s\n' '$(GEMM_OVERLAP) $(GEMM_RECOVERY) $(DATA_CFG)' | cmp -s - $@ || printf '%s\n' '$(GEMM_OVERLAP) $(GEMM_RECOVERY) $(DATA_CFG)' > $@
 .PHONY: FORCE_GEMM_CONFIG
 FORCE_GEMM_CONFIG:
 

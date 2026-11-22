@@ -1,0 +1,20 @@
+// Copyright 2026 KU Leuven.
+// Licensed under the Apache License, Version 2.0, see LICENSE for details.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Shape 0 has 32 rows, 2 inner elements and 32 columns per tile.
+// Each cluster needs 212 KiB for its tensors. The recovery cluster needs
+// another 212 KiB for the remapped chain in its 512 KiB TCDM.
+{
+    num_clusters: 2
+    array_shape: 0
+    transposed_A: 0
+    transposed_B: 0
+    K1: 256
+    N1: 4
+    M1: 4
+    N2: 1
+    addNonZeroC: 0
+    addZeroC: 1
+    accumPrevC: 0
+}

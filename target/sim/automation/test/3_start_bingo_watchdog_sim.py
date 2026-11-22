@@ -119,6 +119,7 @@ Run it
     python3 3_start_bingo_watchdog_sim.py --scenario s10 s11 s13  # same, level 3 (remote link)
     python3 3_start_bingo_watchdog_sim.py --scenario s12          # hemaia_ci, level 2 (cross-cluster)
     python3 3_start_bingo_watchdog_sim.py --scenario gemm_nodes_healthy gemm_nodes_copy gemm_nodes_forward gemm_nodes_second gemm_nodes_after_compute
+    python3 3_start_bingo_watchdog_sim.py --scenario gemm_large_{healthy,copy,forward,after_copy,after_forward,second}
 
 Results: ``<out-root>/<scenario>/result.md`` and the runner's task directory.
 """
@@ -350,7 +351,7 @@ def t1_image_flags(sc: dict) -> str:
         raise ValueError("BINGO_WD_FAULT2 needs GID, CLUSTER and CORE")
     flags = [f for f in flags if f not in fault2]
     if set(flags) - {"-DBINGO_WD_NO_HEARTBEAT", "-DBINGO_WD_NOP_HEARTBEAT", "-DBINGO_C6_SW_CERF", "-DBINGO_WD_ADAPT", "-DBINGO_WD_LATE", "-DBINGO_SDC", "-DBINGO_SDC_QUIET", "-DBINGO_SDC_RECOVER", "-DBINGO_FENCE_FB", "-DBINGO_TASK_TIME", "-DBINGO_SUB_CFG", "-DBINGO_DMA_BEAT",
-                     "-DBINGO_GEMM_RECOVERY=forward", "-DBINGO_GEMM_RECOVERY_TEST"}:
+                     "-DBINGO_GEMM_RECOVERY=forward", "-DBINGO_GEMM_RECOVERY_TEST", "-DBINGO_GEMM_LARGE"}:
         raise ValueError("unsupported T1 image_flags")
     if "-DBINGO_SDC_QUIET" in flags and "-DBINGO_SDC" not in flags:
         raise ValueError("BINGO_SDC_QUIET requires BINGO_SDC")

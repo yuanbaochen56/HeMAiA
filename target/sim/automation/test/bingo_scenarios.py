@@ -546,6 +546,23 @@ SCENARIOS["gemm_nodes_after_compute"] = dict(
     desc="Cluster 0 writes D1 and hangs before done; cluster 1 re-executes the logical GEMM",
 )
 
+# Keep one large image for the healthy control, the first-GEMM 2x2 comparison
+# (hang timing x D1 forwarding), and a fault confined to the second GEMM.
+for _suffix, _base, _after in (
+    ("healthy", "healthy", False),
+    ("copy", "copy", False),
+    ("forward", "forward", False),
+    ("after_copy", "copy", True),
+    ("after_forward", "forward", True),
+    ("second", "second", False),
+):
+    _scene = SCENARIOS["gemm_nodes_" + _base]
+    SCENARIOS["gemm_large_" + _suffix] = dict(
+        _scene, image_flags=_scene["image_flags"] + " -DBINGO_GEMM_LARGE",
+        extra_flags="-DBINGO_WD_FAULT_AFTER_KERNEL=1" if _after else "",
+        gemm_output_bytes=16384, desc="Large two-cluster stacked GEMM: " + _suffix,
+    )
+
 T1_FAMILIES = {
     "F1": ("tch0", "t18", "t19", "t40", "t41", "t42"),
     "F2": ("t43", "t44"),

@@ -37,4 +37,9 @@ def check_nodes(scene, log, uart):
         problems.append(f"replayed parents {replayed}, expected {expected_replay}")
     if CHECK_RE.findall(uart) != [("D2_cluster0", "PASS"), ("D2_cluster1", "PASS")]:
         problems.append("expected a full golden match for each cluster's D2")
+    if "gemm_output_bytes" in scene:
+        checked = re.findall(r"Check \[D2_cluster([01])\]: PASS \((\d+) / (\d+) bytes\)", uart)
+        expected_bytes = str(scene["gemm_output_bytes"])
+        if checked != [(str(cluster), "0", expected_bytes) for cluster in (0, 1)]:
+            problems.append(f"expected two complete {expected_bytes}-byte D2 checks")
     return problems

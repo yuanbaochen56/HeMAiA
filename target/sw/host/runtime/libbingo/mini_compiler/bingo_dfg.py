@@ -26,6 +26,8 @@ except ImportError:
             sys.path.append(user_site)
         import networkx as nx
 
+import bingo_cost
+from bingo_platform import parse_bingo_core_type_ids, parse_task_time_platform
 from bingo_utils import DiGraphWrapper
 from bingo_node import BingoNode
 from bingo_gemm_recovery import GemmRecoveryPair
@@ -179,7 +181,8 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
                  chiplet_ids: list[int] = None,
                  dep_tag_width: int = 4,
                  core_type_ids: dict[tuple[int, int], int] | None = None,
-                 allow_unsafe_replay: bool = False) -> None:
+                 allow_unsafe_replay: bool = False,
+                 platform_cfg=None) -> None:
         super().__init__()
         # HW architecture parameters
         self.num_chiplets = num_chiplets
@@ -201,6 +204,7 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
         # Make sure the node id is starts from 0
         self.id = -1
         self.core_type_ids = dict(core_type_ids or {})
+        self.platform_cfg = platform_cfg or os.environ.get("BINGO_PLATFORM_CFG")
         self._gemm_recovery = None
         self.allow_unsafe_replay = allow_unsafe_replay
         self._unsafe_replay_warned: set[BingoNode] = set()
@@ -1695,7 +1699,52 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
                 host_task_idx += 1
 
 
-    def _emit_scheduler_launch(self, f, chiplet_id):
+    def _watchdog_limits(self):
+        """Compile one H/C pair per physical type, shared by all chiplets and substitutes."""
+        if not self.platform_cfg:
+            return {}
+        platform = bingo_cost.platform_name(**parse_task_time_platform(self.platform_cfg))
+        if platform is None:
+            return {}
+        types = parse_bingo_core_type_ids(self.platform_cfg)
+        longest = {t: 0 for t in types.values() if t}
+        own, levels = {}, {}
+        for node in self._device_table_nodes():
+            slot = node.assigned_cluster_id, node.assigned_core_id
+            if node.node_type == "dummy" or not types.get(slot):
+                continue
+            if not node.kernel_name:
+                own[node], levels[node] = None, frozenset()
+                continue
+            family, key, work, _ = bingo_cost.node_key(node)
+            # A replay may be the first execution of this kernel on its substitute.
+            # Use the whole task so the estimate also covers kernels without heartbeats.
+            own[node] = bingo_cost.watchdog_cycles(node.kernel_name, family, key, work, platform)
+            levels[node] = bingo_cost.shared_levels(node.kernel_name, key)
+
+        # Unordered copies may occupy a shared port while the task runs or fetches code.
+        # Recovery children are outside the descriptor DAG and may run on a substitute.
+        copies = {n: nx.ancestors(self, n) | nx.descendants(self, n) if n in self else set()
+                  for n in own if levels[n]}
+        for node, duration in own.items():
+            kind = types[node.assigned_cluster_id, node.assigned_core_id]
+            ports = levels[node] | {bingo_cost.CODE_LEVEL}
+            waits = [own[copy] for copy, ordered in copies.items()
+                     if copy is not node and node not in ordered and ports & levels[copy]]
+            if duration is None or None in waits:
+                longest[kind] = None
+            elif longest[kind] is not None:
+                longest[kind] = max(longest[kind], duration + sum(waits))
+
+        limits = {}
+        for kind, cycles in longest.items():
+            e = cycles or 0
+            if 4 * e > 0xffffffff:
+                raise ValueError(f"Watchdog timeout for core type {kind} exceeds the 32-bit CSR")
+            limits[kind] = (2 * e, 4 * e)
+        return limits
+
+    def _emit_scheduler_launch(self, f, chiplet_id, watchdog_limits):
         """Emit the scheduler initialization and launch calls."""
         f.write("\n")
         f.write('        OFFLOAD_BINGO_HW_DEBUG_PRINT_SAFE("Chip(%x, %x): [Host] Init HW Bingo Scheduler\\r\\n",\n')
@@ -1703,6 +1752,15 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
 
         if self._gemm_recovery:
             self._gemm_recovery.emit_configuration(f, self.num_cores_per_cluster)
+        if watchdog_limits:
+            f.write(f"#if !defined(BINGO_SDC) && BINGO_WD_TICK_PS == {bingo_cost.CAL_TICK_PS}\n")
+            for kind, (h, c) in sorted(watchdog_limits.items()):
+                f.write(f"        bingo_wd_type_set({kind}, {h}u, {c}u);\n")
+            f.write("#else\n")
+        # An uncalibrated runtime must also replace the previous offload's limits.
+        f.write("        for (unsigned t = 1; t < BINGO_WD_NUM_TYPES; ++t) bingo_wd_type_set(t, 0, 0);\n")
+        if watchdog_limits:
+            f.write("#endif\n")
         f.write(f"        bingo_hw_scheduler_init((uint64_t)(uintptr_t)device_arg_list_chip_{chiplet_id:02x},\n")
         f.write(f"                                (uint64_t)(uintptr_t)device_kernel_list_chip_{chiplet_id:02x},\n")
         f.write(f"                                num_dev_tasks_chip_{chiplet_id:02x},\n")
@@ -1728,6 +1786,7 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
         sorted_handles, handle_name_map = self._collect_memory_handles(sorted_nodes)
         self._validate_kernel_core_assignments(sorted_nodes)
         self._validate_memory_handles(sorted_handles)
+        watchdog_limits = self._watchdog_limits()
 
         # 2. Start emitting C code
         with open(output_path, "w") as f:
@@ -1763,7 +1822,7 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
                 self._emit_task_initialization(f, chiplet_id, sorted_nodes, handle_name_map)
 
                 # E. Emit Scheduler Launch
-                self._emit_scheduler_launch(f, chiplet_id)
+                self._emit_scheduler_launch(f, chiplet_id, watchdog_limits)
 
                 # F. Emit Post-Execute Code (runs after scheduler completes)
                 if post_execute_code:

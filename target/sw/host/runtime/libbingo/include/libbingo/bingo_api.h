@@ -571,8 +571,7 @@ void bingo_pm_set_access_level(uint32_t level);
 // Compatibility entry point for the former scheduler power manager.
 void bingo_hw_scheduler_init_pm(void);
 
-// Per-type watchdog thresholds only shorten the parameter H/C; 0 disables.
-// Global late_cycles is unchanged and must be below C_eff for late reporting.
+// Number of watchdog threshold pairs in the quad controller register map.
 #define BINGO_WD_NUM_TYPES 16
 #ifndef BINGO_EVLOG_ENABLE
 #define BINGO_EVLOG_ENABLE 0
@@ -598,6 +597,8 @@ uint32_t bingo_pm_count(uint32_t cluster, uint32_t counter);
 // (test images built with -DBINGO_PM_COUNT_LOG, after the event log)
 void bingo_pm_count_print(void);
 #endif
+// Static watchdog limits in manager cycles, installed by the graph compiler before launch.
+// A zero pair selects the RTL defaults. Each dispatch samples its physical core type's pair.
 void bingo_wd_type_set(uint32_t type, uint32_t h, uint32_t c);
 void bingo_wd_adapt_set(uint32_t ctrl);
 // Predictive late threshold ([10:9] FRAC) and the learning rules ([6]

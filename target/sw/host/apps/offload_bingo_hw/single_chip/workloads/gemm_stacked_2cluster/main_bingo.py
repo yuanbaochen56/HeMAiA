@@ -113,11 +113,11 @@ def gemm(c, name, params, a, b, d, m, k, n):
             transpose_B=params["transposeB"], accumPrevC=params["accumPrevC"]))
 
 
-def create_dfg(params, h, platform, overlap, recovery="off"):
+def create_dfg(params, h, platform, overlap, recovery="off", platform_cfg=None):
     dfg = BingoDFG(num_chiplets=platform["num_chiplets"],
                    num_clusters_per_chiplet=platform["num_clusters_per_chiplet"],
                    num_cores_per_cluster=platform["num_cores_per_cluster"],
-                   is_host_as_acc=True, chiplet_ids=platform["chiplet_ids"])
+                   is_host_as_acc=True, chiplet_ids=platform["chiplet_ids"], platform_cfg=platform_cfg)
     for c in range(params["num_clusters"]):
         inputs = ({name: BingoMemSymbol("cluster1_" + name) for name in ("A1", "B1", "B2")}
                   if recovery != "off" and c == 1 else h)
@@ -181,7 +181,8 @@ def main():
     platform = parse_platform_cfg(args.platformcfg)
     if not guard_cluster_count(merged, platform, args.output_dir, args.output_offload_file_name):
         return
-    dfg = create_dfg(params, define_memory_handles(params), platform, args.overlap, args.recovery)
+    dfg = create_dfg(params, define_memory_handles(params), platform, args.overlap, args.recovery,
+                     platform_cfg=args.platformcfg)
     dfg.bingo_compile_dfg(APP_NAME + (" (overlap)" if args.overlap else ""), args.output_dir,
                           args.output_offload_file_name,
                           extra_include_header_list=[args.data_h.name if args.data_h else "gemm_data.h"],

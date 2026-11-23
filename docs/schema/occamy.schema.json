@@ -290,19 +290,19 @@
                 },
                 "bingo_watchdog_timeout_cycles": {
                     "type": "integer",
-                    "description": "Bingo HW manager watchdog timeout (WatchdogHeartbeatTimeoutCycles): quad-clock cycles a busy core may run without writing the heartbeat CSR before it is reported dead_suspect.",
+                    "description": "Default quad-clock cycles a busy core can go without a heartbeat before suspicion when its type has no compiled watchdog limits.",
                     "minimum": 1,
                     "default": 10000000
                 },
                 "bingo_wd_tick_ps": {
                     "type": "integer",
-                    "description": "One watchdog tick of the bingo HW manager in ps: a manager (quad) clock cycle, counted at the normal power level. Exported as BINGO_WD_TICK_PS in occamy.h for the compile-time task-time estimates of the mini-compiler (bingo_cost.py). Default 28000: the 500 MHz testharness reference clock divided by 14.",
+                    "description": "Manager clock period in ps, exported as BINGO_WD_TICK_PS in occamy.h for the DFG compiler's watchdog calibration. The default of 28000 corresponds to the 500 MHz testharness reference clock divided by 14.",
                     "minimum": 1,
                     "default": 28000
                 },
                 "bingo_watchdog_confirm_timeout_cycles": {
                     "type": "integer",
-                    "description": "Bingo HW manager confirm timeout (WatchdogConfirmTimeoutCycles): quad-clock cycles without heartbeat after which a busy core is fenced (sticky) and its outstanding tasks are replayed on an allowed live core. Must exceed bingo_watchdog_timeout_cycles; 0 disables fencing and replay (detection only).",
+                    "description": "Default quad-clock cycles without heartbeat before fencing and replay when a core type has no compiled watchdog limits. A nonzero value must exceed bingo_watchdog_timeout_cycles. Zero selects detection-only mode even if the compiler supplies limits.",
                     "minimum": 0,
                     "default": 0
                 },

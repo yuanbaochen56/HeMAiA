@@ -17,20 +17,18 @@
 # (Proper fix: grouped targets `&:`, GNU make >= 4.3.)
 .NOTPARALLEL:
 
-# Discover the platform slot/type table only for A7 class grouping.
-# Replay and fallback still require explicit BingoDFG core_type_ids.
+# The hardware DFG compiler calibrates the watchdog against this platform header.
 export BINGO_PLATFORM_CFG = $(PLATFORM_H)
-
-# Images built with -DBINGO_TASK_TIME: the mini-compiler adds its task-time estimates
-# to the generated offload header (bingo_cost.py); without the flag it emits nothing new.
-# A stamp in the workload's build directory regenerates the header when the flag changes.
 export BINGO_TASK_TIME = $(if $(filter -DBINGO_TASK_TIME,$(USER_FLAGS)),1)
+
 ifneq ($(strip $(OFFLOAD_H)),)
+# Switching device runtime variants also rebuilds the host's generated offload.
 TASK_TIME_CONFIG = $(dir $(OFFLOAD_H))build/task_time_config
+WATCHDOG_RUNTIME_FLAGS = $(filter -DBINGO_SDC% -DBINGO_TASK_TIME%,$(USER_FLAGS))
 $(OFFLOAD_H): $(TASK_TIME_CONFIG)
 $(TASK_TIME_CONFIG): FORCE_TASK_TIME_CONFIG
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(BINGO_TASK_TIME)' | cmp -s - $@ || printf '%s\n' '$(BINGO_TASK_TIME)' > $@
+	@printf '%s\n' '$(WATCHDOG_RUNTIME_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(WATCHDOG_RUNTIME_FLAGS)' > $@
 .PHONY: FORCE_TASK_TIME_CONFIG
 FORCE_TASK_TIME_CONFIG:
 endif
@@ -200,6 +198,9 @@ RISCV_LDFLAGS += -Wl,--gc-sections
 ifneq (,$(filter $(BINGO_HOST),True true TRUE 1))
 LIBBINGO_DIR = $(abspath $(RUNTIME_DIR)/libbingo)
 
+ifneq ($(strip $(OFFLOAD_H)),)
+$(OFFLOAD_H): $(PLATFORM_H) $(addprefix $(LIBBINGO_DIR)/mini_compiler/,bingo_cost.py bingo_dfg.py bingo_platform.py)
+endif
 
 # libbingo (includes already added above unconditionally)
 BINGO_LIB_DIR = $(LIBBINGO_DIR)/build

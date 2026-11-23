@@ -1,8 +1,9 @@
 """Compile-time task-time estimates for the bingo HW manager watchdog.
 
-The watchdog (bingo_hw_manager_watchdog) times every busy device slot in watchdog
-ticks: manager clock cycles, counted at the normal power level
-(bingo_hw_manager_wd_tick; BINGO_WD_TICK_PS in occamy.h). A task gets two numbers:
+The replay/remap manager counts raw clock cycles since the last heartbeat.
+BingoDFG programs static limits per physical core type. watchdog_cycles()
+converts whole-task measurements to boot-divider cycles. The normal-level
+calibration and offline analysis use BINGO_WD_TICK_PS and two time estimates:
   E_tot  ticks from its dispatch to its done;
   E_int  the longest interval without progress (dispatch, heartbeat or done)
          (interval()): the fixed part F of a GEMM under the GEMM model (its array
@@ -158,6 +159,13 @@ CALIBRATION = {
         models={
             'copy L1>L3': (116.23, 0.0155, 262144),
             'copy L3>L1': (107.26, 0.0156, 262144),
+        },
+        # Successful recovery DMA children in gemm_stacked_2cluster (small and large,
+        # copy and forwarding, b1e1f51/595de8a). Maximum dispatch-to-done cycles at
+        # the boot divider, ceil((done_ps - dispatch_ps) / 28000), per direction/size.
+        boot_copy_warm={
+            'size=1024 L1r>L1': 199, 'size=4096 L1r>L1': 262, 'size=65536 L1r>L1': 1954,
+            'size=4096 L1>L1r': 231, 'size=16384 L1>L1r': 506, 'size=65536 L1>L1r': 1877,
         },
         gemm=dict(warm=1180, cold=2595)),
     "hemaia_ci_4cluster": dict(
@@ -359,6 +367,20 @@ def estimate(kernel: str, family: str, key: str, work, cold: bool, platform: str
     if value is None:
         return None, "no measurement and no model"
     return math.ceil(value), source
+
+
+def watchdog_cycles(kernel: str, family: str, key: str, work, platform: str | None) -> int | None:
+    """Whole-task estimate at the boot divider, including a cold start on a substitute."""
+    cal = CALIBRATION.get(platform)
+    if cal is None:
+        return None
+    if kernel == COPY_KERNEL and key in cal.get("boot_copy_warm", {}):
+        return cal["boot_copy_warm"][key] + PM_OFF_FACTOR * cal["cold_term"][kernel]
+    cold, _ = estimate(kernel, family, key, work, True, platform)
+    warm, _ = estimate(kernel, family, key, work, False, platform)
+    if cold is None or warm is None:
+        return None
+    return PM_OFF_FACTOR * max(cold, warm)
 
 
 def interval(kernel: str, key: str, e_tot, cold: bool, platform: str | None, ints: dict):

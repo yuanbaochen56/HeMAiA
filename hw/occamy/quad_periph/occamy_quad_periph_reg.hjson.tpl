@@ -590,27 +590,27 @@
     },
     { multireg: {
       name: "BINGO_WD_TYPE_H",
-      desc: "Per-type suspect threshold in watchdog ticks. 0 or values above parameter H use H.",
+      desc: "Compiled suspect threshold H for this core type, in manager clock cycles.",
       swaccess: "rw",
       hwaccess: "hro",
       count: "NumBingoCoreTypes",
       cname: "bingo_wd_type_h",
       fields: [
         { bits: "31:0", resval: "0", name: "THRESHOLD",
-          desc: "Only shortens H. Global late_cycles is unchanged; host must choose late_cycles below C_eff for late reporting before fence."
+          desc: "Dispatch samples H and C together. A zero H or a C at or below H selects both RTL defaults."
         }
       ]
     }},
     { multireg: {
       name: "BINGO_WD_TYPE_C",
-      desc: "Per-type fence threshold in watchdog ticks. Only nonzero values at most C and above H_eff apply; C=0 never fences.",
+      desc: "Compiled fence threshold C for this core type, in manager clock cycles.",
       swaccess: "rw",
       hwaccess: "hro",
       count: "NumBingoCoreTypes",
       cname: "bingo_wd_type_c",
       fields: [
         { bits: "31:0", resval: "0", name: "THRESHOLD",
-          desc: "Invalid values use parameter C. Global late_cycles is unchanged; host must choose late_cycles below C_eff."
+          desc: "A programmed pair requires C greater than H. A zero RTL confirm parameter always selects detection-only mode."
         }
       ]
     }},

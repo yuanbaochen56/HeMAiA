@@ -82,6 +82,14 @@ class BucketTests(unittest.TestCase):
 
 
 class EstimateTests(unittest.TestCase):
+    def test_boot_divider_recovery_dma(self):
+        self.assertEqual(cost.watchdog_cycles(COPY, "copy", "size=65536 L1r>L1", 65536, "hemaia_ci"),
+                         1954 + 2 * 410)
+        self.assertEqual(cost.watchdog_cycles(COPY, "copy", "size=4096 L1>L1r", 4096, "hemaia_ci"),
+                         231 + 2 * 410)
+        self.assertIsNone(cost.watchdog_cycles(COPY, "copy", "size=8192 L1>L1r", 8192, "hemaia_ci"))
+        self.assertIsNone(cost.watchdog_cycles(COPY, "copy", "size=4096 L1r>L1", 4096, "hemaia_ci_4cluster"))
+
     def test_task_keys(self):
         self.assertEqual(cost.task_key(COPY, dict(size=256), "L3", "L1"), ("copy", "size=256 L3>L1", 256))
         self.assertEqual(cost.task_key(GEMM, dict(M=1, K=2, N=1, array_shape_idx=1, transpose_A=0))[1],

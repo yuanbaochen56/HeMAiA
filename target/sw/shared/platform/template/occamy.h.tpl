@@ -45,9 +45,8 @@
 // DEP_TAG_WIDTH from this, and the mini-compiler passes it to BingoDFG(dep_tag_width=).
 #define BINGO_DEP_TAG_WIDTH            ${dep_tag_width}
 
-// One watchdog tick of the bingo HW manager in ps (s1_quadrant.bingo_wd_tick_ps): a
-// manager clock cycle, counted at the normal power level. The mini-compiler converts
-// its task-time estimates with it (bingo_cost.py, BINGO_TASK_TIME images only).
+// Period of the bingo manager clock in ps. The DFG compiler uses this period
+// and the platform geometry to select its watchdog calibration.
 #define BINGO_WD_TICK_PS               ${bingo_wd_tick_ps}
 % if acc_reset_channel is not None:
 

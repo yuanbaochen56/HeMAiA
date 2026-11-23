@@ -481,7 +481,7 @@ void bingo_close_all_clusters(bingo_task_t **task_list, uint32_t num_tasks);
 /////////////////////////
 // BINGO HW Scheduler //
 /////////////////////////
-// Idle / normal clock-division power levels programmed by bingo_hw_scheduler_init_pm().
+// Legacy Bingo PM configuration values retained for source compatibility.
 // Exposed so DVFS can seed its ack with the correct boot (= normal) level instead of a
 // stale 0 (which would otherwise cause a spurious initial RAISE doorbell).
 #define BINGO_PM_IDLE_POWER_LEVEL   25
@@ -568,6 +568,7 @@ void bingo_pm_set_access_level(uint32_t level);
 // Configure the power-management registers (idle/normal power levels, per-core
 // power domains, EN_IDLE_PM) without starting a task offload. Exposed so a test
 // can arm the PM + DVFS on a single chiplet.
+// Compatibility entry point for the former scheduler power manager.
 void bingo_hw_scheduler_init_pm(void);
 
 // Per-type watchdog thresholds only shorten the parameter H/C; 0 disables.

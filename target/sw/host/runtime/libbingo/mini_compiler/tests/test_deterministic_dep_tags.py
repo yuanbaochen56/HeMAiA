@@ -44,16 +44,20 @@ class DeterministicDepTagTests(unittest.TestCase):
 
     def test_actual_multi_solution_workload_is_identical_across_hash_seeds(self):
         tests = Path(__file__).resolve().parent
-        source = (
-            "import json,sys\n"
-            f"sys.path.insert(0, {str(tests)!r})\n"
-            "from test_early_exit_workload import EarlyExitWorkloadTests\n"
-            "test=EarlyExitWorkloadTests()\n"
-            "try:\n"
-            " test.setUp(); test.generate()\n"
-            " print(json.dumps(test.output))\n"
-            "finally: test.doCleanups()\n"
-        )
+        # Two independent fork/join stages share a physical source and consumer.
+        source = f"""
+import json, sys, tempfile
+sys.path.insert(0, {str(tests)!r})
+from test_core_codegen import BingoDFG, BingoNode, compile_graph
+graph = BingoDFG(1, 1, 2, True, [0])
+nodes = [BingoNode(0, 0, core, node_name=f"op{{i}}") for i, core in enumerate((0, 1, 0, 1, 0, 1, 0, 1))]
+for node in nodes:
+    graph.bingo_add_node(node)
+for a, b in ((0, 1), (0, 2), (1, 3), (2, 3), (4, 5), (4, 6), (5, 7), (6, 7)):
+    graph.bingo_add_edge(nodes[a], nodes[b])
+with tempfile.TemporaryDirectory() as directory:
+    print(json.dumps(compile_graph(graph, directory)))
+"""
         outputs = []
         for seed in ("0", "1", "2", "random"):
             outputs.append(subprocess.check_output(

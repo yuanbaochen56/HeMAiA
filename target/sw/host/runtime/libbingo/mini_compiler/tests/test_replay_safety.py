@@ -17,7 +17,7 @@ from bingo_kernel_args import (
 )
 from bingo_mem_handle import BingoMemAlloc, BingoMemFixedAddr, BingoMemSymbol
 from bingo_node import BingoNode
-from test_cerf_fallback import compile_graph, fixture
+from test_core_codegen import compile_graph
 
 TYPES = {(0, 0): 1, (0, 1): 2, (0, 2): 0,
          (1, 0): 1, (1, 1): 2, (1, 2): 0}
@@ -140,7 +140,6 @@ class ReplaySafetyTests(unittest.TestCase):
         for kind, core, kernel, encoded in [
             ("normal", 2, "__host_bingo_kernel_int32_add", 0),
             ("dummy", 1, "", 1),
-            ("gating", 1, "", 2),
             ("entry", 1, "", 0),
             ("exit", 1, "", 0),
             ("normal", 1, "__snax_bingo_kernel_exit", 0),
@@ -188,24 +187,6 @@ class ReplaySafetyTests(unittest.TestCase):
         restored.node_type = g.bingo_unpack_node(after)["node_type"]
         restored.non_idempotent = g.bingo_unpack_node(after)["non_idempotent"]
         self.assertEqual(g.bingo_unpack_node(g.bingo_pack_node(restored))["task_type"], 3)
-
-    def test_host_fallback_rejects_automatic_and_explicit_marks(self):
-        shared = BingoMemAlloc("x", 32)
-        for n in (copy(shared, shared), copy(shared, BingoMemAlloc("other", 32))):
-            g = graph()
-            g.bingo_add_node(n)
-            if n.kernel_args.src_addr is not n.kernel_args.dst_addr:
-                n.non_idempotent = True
-            with self.assertRaisesRegex(ValueError, "non-idempotent"):
-                g.bingo_add_host_fallback(n)
-
-    def test_cerf_primary_group_warns_and_still_compiles(self):
-        g, primary, _, _ = fixture()
-        primary.non_idempotent = True
-        with tempfile.TemporaryDirectory() as directory, \
-                self.assertWarnsRegex(UserWarning, "backup must not read"):
-            output = compile_graph(g, directory)
-        self.assertIn("Type=3", output)
 
     def test_unsafe_header_is_explicit_and_safe_header_unchanged(self):
         for unsafe in (False, True):

@@ -30,7 +30,7 @@ class ExitDescriptorTests(unittest.TestCase):
         graph = self.graph()
         node = self.node("__snax_bingo_kernel_dummy")
         node.node_id = 4095
-        node.cond_exec_en = True
+        node.cond_exec_en = False
         node.cond_exec_group_id = 31
         node.cond_exec_invert = True
         node.assigned_cluster_id = 1

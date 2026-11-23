@@ -600,45 +600,19 @@ module ${name}_quad_ctrl
   );
 
 `ifndef SYNTHESIS
-  // The bingo internals the logs below read by hierarchical name. bingo keeps
-  // these names for it (see the declarations in bingo_hw_manager_top and
-  // bingo_hw_manager_ctrl); a rename there must be made here too.
-`define QUAD_CTRL_BINGO_RISK_EPOCH_END i_bingo_hw_manager.i_ctrl.risk_epoch_end
-`define QUAD_CTRL_BINGO_RISK_CNT       i_bingo_hw_manager.i_ctrl.risk_cnt_q
-`define QUAD_CTRL_BINGO_RISK_CLEAR     i_bingo_hw_manager.risk_clear
-`define QUAD_CTRL_BINGO_CORE_FENCED    i_bingo_hw_manager.core_fenced
-`define QUAD_CTRL_BINGO_WD_LATE        i_bingo_hw_manager.wd_late
+  // The system test reads dispatch, completion and GEMM proxy signals from the manager.
 `define QUAD_CTRL_BINGO_READY_POP      i_bingo_hw_manager.ready_queue_pop
 `define QUAD_CTRL_BINGO_READY_DATA     i_bingo_hw_manager.ready_queue_data_out
 `define QUAD_CTRL_BINGO_DONE_PUSH      i_bingo_hw_manager.done_q_push
 `define QUAD_CTRL_BINGO_DONE_DATA      i_bingo_hw_manager.done_q_data_in
 `define QUAD_CTRL_BINGO_CHILD_ACK      i_bingo_hw_manager.child_ack_valid
 `define QUAD_CTRL_BINGO_PROXY_PUSH     i_bingo_hw_manager.done_remote.push
-  // With degradation or late-beat monitoring enabled, log actual dispatches.
-  // Check cleared branches and tasks routed away from an at-risk slot.
-  cfg_t bingo_risk_clear_log_q;
-  always @(posedge ${quad_ctrl_axi_lite_xbar.clk} or negedge ${quad_ctrl_axi_lite_xbar.rst}) begin
-    if (!${quad_ctrl_axi_lite_xbar.rst}) bingo_risk_clear_log_q <= '0;
-    else begin
-      bingo_risk_clear_log_q <= bingo_risk_clear;
-      if (bingo_risk_clear != bingo_risk_clear_log_q)
-        $display("[BINGO_RISK_CLEAR] %0t mask=0x%0h", $time, bingo_risk_clear);
-    end
-  end
   logic dispatch_log_en;
   initial dispatch_log_en = $test$plusargs("bingo_dispatch_log");
   for (genvar core = 0; core < BINGO_HW_MANAGER_NR_CORE_PER_CLUSTER; core++) begin : gen_bingo_dispatch_core_log
     for (genvar cluster = 0; cluster < NrClustersPerQuad; cluster++) begin : gen_bingo_dispatch_cluster_log
       always @(posedge ${quad_ctrl_axi_lite_xbar.clk}) begin
-        if (${quad_ctrl_axi_lite_xbar.rst} && `QUAD_CTRL_BINGO_RISK_EPOCH_END &&
-            (`QUAD_CTRL_BINGO_RISK_CNT[core][cluster] != 0) &&
-            !`QUAD_CTRL_BINGO_RISK_CLEAR[core][cluster] &&
-            !`QUAD_CTRL_BINGO_CORE_FENCED[core][cluster] &&
-            !`QUAD_CTRL_BINGO_WD_LATE[core][cluster])
-          $display("[BINGO_RISK_DECAY] %0t core=%0d cluster=%0d count=%0d -> count=%0d",
-                   $time, core, cluster, `QUAD_CTRL_BINGO_RISK_CNT[core][cluster],
-                   `QUAD_CTRL_BINGO_RISK_CNT[core][cluster] >> 1);
-        if (${quad_ctrl_axi_lite_xbar.rst} && ((|bingo_cerf_fb_en) || (|bingo_risk_late) || dispatch_log_en) &&
+        if (${quad_ctrl_axi_lite_xbar.rst} && dispatch_log_en &&
             `QUAD_CTRL_BINGO_READY_POP[core][cluster])
           $display("[BINGO_DISPATCH] %0t chip=%0d task=%0d core=%0d cluster=%0d",
                    $time, chip_id_i, `QUAD_CTRL_BINGO_READY_DATA[core][cluster].task_id,
@@ -652,11 +626,6 @@ module ${name}_quad_ctrl
       end
     end
   end
-`undef QUAD_CTRL_BINGO_RISK_EPOCH_END
-`undef QUAD_CTRL_BINGO_RISK_CNT
-`undef QUAD_CTRL_BINGO_RISK_CLEAR
-`undef QUAD_CTRL_BINGO_CORE_FENCED
-`undef QUAD_CTRL_BINGO_WD_LATE
 `undef QUAD_CTRL_BINGO_READY_POP
 `undef QUAD_CTRL_BINGO_READY_DATA
 `undef QUAD_CTRL_BINGO_DONE_PUSH

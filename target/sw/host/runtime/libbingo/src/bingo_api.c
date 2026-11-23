@@ -733,74 +733,8 @@ int64_t* bingo_hw_scheduler_get_host_kernel(int64_t* host_kernel_list_base, uint
     return &host_kernel_list_base[host_task_id];
 }
 
-void bingo_hw_scheduler_init_pm(){
-    BINGO_PRINTF(1, "Chip(%x, %x): [Host] Initializing HW Scheduler Power Manager\r\n", get_current_chip_loc_x(), get_current_chip_loc_y());
-    // Init the power manager
-    // We need to prepare the following registers:
-    // 1. quad_ctrl_idle_power_level_addr: set to the desired power level for idle state
-    // For simulation we can set to roughly 1/4 of the normal speed (6)
-    writew(BINGO_PM_IDLE_POWER_LEVEL,    (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_idle_power_level_addr()));
-    // 2. quad_ctrl_norm_power_level_addr: set to the desired power level for normal state
-    // For simulation the default value is 6
-    // This is due to the 4Ghz PLL divided by 16 gives
-    // For chip testing, we should choose another value derived from the 4Ghz PLL
-    writew(BINGO_PM_NORMAL_POWER_LEVEL,  (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_norm_power_level_addr()));
-    // 2b. quad_ctrl_boost_power_level_addr: level while a core runs a dead core's tasks (0 = off)
-    writew(BINGO_CFG(pm_boost_power_level, BINGO_PM_BOOST_POWER_LEVEL),
-           (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_boost_power_level_addr()));
-    writew(BINGO_CFG(boost_policy, BINGO_BOOST_POLICY),
-           (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_boost_policy_addr()));
-    // 2c. quad_ctrl_idle_entry_delay_addr: cycles of idleness before a domain drops to the idle level (0 = at once)
-    writew(BINGO_CFG(pm_idle_entry_delay, BINGO_PM_IDLE_ENTRY_DELAY),
-           (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_idle_entry_delay_addr()));
-    // 2d. quad_ctrl_access_wake_hold_addr: cycles an accessed cluster stays awake after the last access (0 = off)
-    writew(BINGO_CFG(pm_access_wake_hold, BINGO_PM_ACCESS_WAKE_HOLD),
-           (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_access_wake_hold_addr()));
-    bingo_pm_set_recovery_hold(BINGO_CFG(recovery_hold, BINGO_RECOVERY_HOLD));
-    bingo_pm_set_access_level(BINGO_CFG(pm_access_level, BINGO_PM_ACCESS_LEVEL));
-#if BINGO_TEST_CFG
-    printf_safe("Chip(%x, %x): [Host] Bingo PM: test configuration\r\n",
-                get_current_chip_loc_x(), get_current_chip_loc_y());
-#else
-    printf_safe("Chip(%x, %x): [Host] Bingo PM: idle_level=%d normal_level=%d boost_level=%d idle_entry_delay=%d access_wake_hold=%d boost_policy=0x%x\r\n",
-                get_current_chip_loc_x(), get_current_chip_loc_y(),
-                BINGO_PM_IDLE_POWER_LEVEL, BINGO_PM_NORMAL_POWER_LEVEL,
-                BINGO_PM_BOOST_POWER_LEVEL, BINGO_PM_IDLE_ENTRY_DELAY, BINGO_PM_ACCESS_WAKE_HOLD,
-                BINGO_BOOST_POLICY);
-#endif
-    // 3. quad_ctrl_pm_base_hi_addr: set to the high 32 bits of the power manager base address
-    uint64_t CLK_CONTROLLER_ADDR = chiplet_addr_transform(HEMAIA_CLK_RST_CONTROLLER_BASE_ADDR);
-    writew((uint32_t)(CLK_CONTROLLER_ADDR>>32),       (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_pm_base_hi_addr()));
-    // 4. quad_ctrl_pm_base_lo_addr: set to the low 32 bits of the power manager base address
-    writew((uint32_t)(CLK_CONTROLLER_ADDR),           (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_pm_base_lo_addr()));
-    // 5. quad_ctrl_core_power_domain_addr: set to the core power domain
-    // First iterate the cores and then clusters
-    // cluster 0 core0, cluster 0 core1 cluster 0 core2, cluster 1 core 1
-    // From the hardware design, we have the following power domain mapping:
-    // Domain 0: Host core
-    // Domain 1: Cluster 0
-    // Domain 2: Cluster 1
-    // ...
-    // At most we have 32 domains (0-31)
-    // The extra slot (N_CORES_PER_CLUSTER) is the host in cluster 0;
-    // in every other cluster it is tied-off. Exclude all extra slots from PM.
-    uint32_t core_power_domain;
-    uint32_t idx;
-    for (uint32_t cluster = 0; cluster < N_CLUSTERS_PER_CHIPLET; cluster++){
-        for (uint32_t core = 0; core < N_CORES_PER_CLUSTER + 1; core++){ // +1 for the host core
-            idx = cluster * (N_CORES_PER_CLUSTER + 1) + core;
-            if (core == N_CORES_PER_CLUSTER){
-                // Host or tied-off slot, not part of a managed power domain
-                core_power_domain = BINGO_PM_NO_DOMAIN;
-            } else {
-                core_power_domain = cluster + 1; // Cluster i
-            }
-            writew(core_power_domain, (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_core_power_domain_addr(idx)));
-        }
-    }
-    // 6. quad_ctrl_enable_idle_pm_addr: set to 1 to enable idle power management
-    writew(BINGO_PM_IDLE_ENABLE,          (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_enable_idle_pm_addr()));
-    asm volatile("fence" ::: "memory");
+void bingo_hw_scheduler_init_pm(void) {
+    // Kept for applications built against the original manager API.
 }
 
 void bingo_pm_set_recovery_hold(uint32_t cycles) {
@@ -854,60 +788,7 @@ void bingo_evlog_print(void) {
 
 
 #if BINGO_TEST_CFG && defined(BINGO_C6_SW_CERF)
-// C6 baselines (evaluation images only), chosen by bingo_test_cfg.cerf_fb_mode.
-// Modes 1 and 2 take the degradation table away from the manager before it
-// starts; mode 1 then applies the same entries from the host.
-static uint32_t c6_types, c6_controlled, c6_value, c6_sw_evt, c6_sw_writes;
-
-// The CERF write that the table stands for (clear one group, set another per
-// entry) is built here, so that the poll path only issues it.
-static void bingo_c6_cerf_init(void) {
-    if (!bingo_test_cfg.cerf_fb_mode) return;
-    c6_types = readw((uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_cerf_fb_en_addr()));
-    for (uint32_t t = 0; t < BINGO_WD_NUM_TYPES; ++t) {
-        if (!(c6_types & (1u << t))) continue;
-        uint32_t map = readw((uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_cerf_fb_map_addr(t)));
-        uint32_t clear = 1u << (map & 0x1f), set = 1u << ((map >> 8) & 0x1f);
-        c6_controlled |= clear | set;
-        c6_value = (c6_value & ~clear) | set;
-    }
-    bingo_cerf_fb_enable(0);
-}
-
-// Mode 1: wait for the next host task without stalling on the ready read. On
-// the first replay_stuck seen, apply every table entry in one CERF write. The
-// C6 workloads have one entry, the type that gets stuck; with several the
-// manager would apply only the stuck type's.
-static void bingo_c6_sw_cerf_wait(void) {
-    if (bingo_test_cfg.cerf_fb_mode != 1) return;
-    uintptr_t status = (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_status_addr());
-    while (!bingo_host_ready_pending()) {
-        if (!c6_sw_writes && (readw(status) & 0x1)) {
-            bingo_cerf_update(c6_controlled, c6_value);
-            c6_sw_evt = c6_types;
-            ++c6_sw_writes;
-        }
-        if (bingo_test_cfg.cerf_poll_cycles) {
-            uint64_t start = bingo_mcycle();
-            while (bingo_mcycle() - start < bingo_test_cfg.cerf_poll_cycles) {}
-        }
-    }
-}
-
-uint32_t bingo_c6_sw_cerf_evt(void) {
-    return c6_sw_evt;
-}
-#endif
-
-#ifdef BINGO_TASK_TIME
-// The BINGO_WD_BUDGET word of a task-time image: budget with EST_FLOOR [7] set,
-// so the compiler's estimates also bound the learned watchdog bounds from below
-// (a class without an estimate is not affected); floor_off [0] set or
-// BINGO_WD_EST_FLOOR 0 leaves [7] as budget has it. Branch-free: the host takes
-// the same time either way.
-static uint32_t bingo_task_time_budget(uint32_t budget, uint32_t floor_off) {
-    return budget | (((BINGO_WD_EST_FLOOR != 0) & ~floor_off & 1u) << 7);
-}
+uint32_t bingo_c6_sw_cerf_evt(void) { return 0; }
 #endif
 
 #if BINGO_GEMM_NODE_RECOVERY
@@ -961,84 +842,9 @@ void bingo_hw_scheduler_init(uint64_t dev_arg_base_addr, uint64_t dev_kernel_bas
         writew(ptr_dev_kernel_base,              (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_kernel_ptr_addr(i)));
         writew(ptr_global_id_to_dev_id_base, (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_global_id_to_dev_id_addr(i)));
     }
-    // Init the power manager
-    bingo_hw_scheduler_init_pm();
-    // The rest of the init writes the manager's controls in one of two orders:
-    //   default build (BINGO_TEST_CFG 0)      evaluation image (BINGO_TEST_CFG 1,
-    //                                         the T1 data bingo_test_cfg)
-    //   1. event log enable                   1. proxy timeout, park request, risk
-    //   2. proxy timeout, park request,          late / epoch / policy / confirm
-    //      risk late / epoch / policy /          (BINGO_CFG: the T1 fields)
-    //      confirm (BINGO_CFG: the macros)    2. wd_type H and C of every type
-    //   3. total-time budget and              3. by image flag: wd_adapt (every
-    //      EST_FLOOR, if BINGO_TASK_TIME         version-3 image), wd_late, the
-    //      is defined                            budget, the substitute choice
-    //   4. CERF degradation of one slot's     4. event log enable
-    //      type, if BINGO_CERF_FB_CLUSTER     5. CERF degradation, C6 software CERF
-    //   then both: task list, start, host init done.
-    // They stay apart: one order for both would change the default images and
-    // the T1 images (code and the timing of the host's writes), which must stay
-    // byte for byte the same.
-#if !BINGO_TEST_CFG
-    bingo_evlog_enable(BINGO_EVLOG_ENABLE);
-#endif
     // Level 3: proxy timeout (0 = wait forever for a remote done)
     writew(BINGO_CFG(remote_proxy_timeout, BINGO_REMOTE_PROXY_TIMEOUT),
            (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_remote_proxy_timeout_addr()));
-    // Core parking (0 = none): the slots drain before any task is offloaded
-    writew(BINGO_CFG(park_req, BINGO_PARK_REQ),
-           (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_park_req_addr()));
-    // Fault precursors (0 = off)
-    writew(BINGO_CFG(risk_late, BINGO_RISK_LATE),
-           (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_risk_late_addr()));
-    writew(BINGO_CFG(risk_epoch, BINGO_RISK_EPOCH),
-           (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_risk_epoch_addr()));
-    writew(BINGO_CFG(risk_policy, BINGO_RISK_POLICY),
-           (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_risk_policy_addr()));
-    writew(BINGO_CFG(risk_confirm, BINGO_RISK_CONFIRM),
-           (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_risk_confirm_addr()));
-#if BINGO_TEST_CFG
-    for (uint32_t type = 0; type < BINGO_WD_NUM_TYPES; ++type) {
-        bingo_wd_type_set(type, bingo_test_cfg.wd_type_h[type], bingo_test_cfg.wd_type_c[type]);
-    }
-    // wd_adapt: every version-3 image (bingo_test_cfg.h), so mostly a 0 from the T1 data
-#ifdef BINGO_WD_ADAPT
-    bingo_wd_adapt_set(bingo_test_cfg.wd_adapt);
-#endif
-#ifdef BINGO_WD_LATE
-    bingo_wd_late_set(bingo_test_cfg.wd_late);
-#endif
-#ifdef BINGO_TASK_TIME
-    // task_time [5]: EST_FLOOR as the wd_budget word has it
-    bingo_wd_budget_set(bingo_task_time_budget(bingo_test_cfg.wd_budget, bingo_test_cfg.task_time >> 5));
-#endif
-#ifdef BINGO_SUB_CFG
-    bingo_sub_spare_set(bingo_test_cfg.sub_spare);
-    // the word holds the bits cleared from all ones, so 0 keeps one partition
-    bingo_sub_part_set(~bingo_test_cfg.sub_part_clear);
-#endif
-    bingo_evlog_enable(bingo_test_cfg.evlog_enable);
-    if (bingo_test_cfg.cerf_fb_enable) {
-        uint32_t type = BINGO_CORE_TYPE_ID(bingo_test_cfg.cerf_fb_cluster, bingo_test_cfg.cerf_fb_core);
-        bingo_cerf_fb_set(type, bingo_test_cfg.cerf_fb_clear, bingo_test_cfg.cerf_fb_set);
-        bingo_cerf_fb_enable(1u << type);
-    }
-#ifdef BINGO_C6_SW_CERF
-    bingo_c6_cerf_init();
-#endif
-#else
-#ifdef BINGO_TASK_TIME
-    // Total-time budget against the compiler's estimates (BINGO_WD_BUDGET, off
-    // unless defined) and EST_FLOOR (on unless BINGO_WD_EST_FLOOR is 0)
-    bingo_wd_budget_set(bingo_task_time_budget(BINGO_WD_BUDGET, 0));
-#endif
-#ifdef BINGO_CERF_FB_CLUSTER
-    // CERF degradation for the core type of one slot (off unless defined)
-    bingo_cerf_fb_set(BINGO_CORE_TYPE_ID(BINGO_CERF_FB_CLUSTER, BINGO_CERF_FB_CORE),
-                      BINGO_CERF_FB_CLEAR, BINGO_CERF_FB_SET);
-    bingo_cerf_fb_enable(1u << BINGO_CORE_TYPE_ID(BINGO_CERF_FB_CLUSTER, BINGO_CERF_FB_CORE));
-#endif
-#endif
     // Init the task desc list base and num tasks
     writew(bingo_hw_scheduler_task_desc_list_base>>32,       (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_task_desc_base_hi_addr()));
     writew((uint32_t)bingo_hw_scheduler_task_desc_list_base, (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_task_desc_base_lo_addr()));
@@ -1059,20 +865,10 @@ void bingo_hw_scheduler_print_status(){
     uint32_t status  = readw((uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_status_addr()));
     uint32_t fenced  = readw((uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_core_fenced_addr()));
     uint32_t suspect = readw((uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_core_dead_suspect_addr()));
-    uint32_t park_fail = readw((uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_park_fail_addr()));
-    uint32_t cerf      = readw((uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_cerf_status_addr()));
-    printf_safe("Chip(%x, %x): [Host] Bingo status: replay_stuck=%d remote_done_mismatch=%d link_error=%d fenced=0x%x dead_suspect=0x%x remote_timeout=%d park_fail=0x%x cerf=0x%x cerf_fb_en=0x%x cerf_fb_evt=0x%x risk=0x%x replay_blocked=0x%x\r\n",
-                get_current_chip_loc_x(), get_current_chip_loc_y(),
-                status & 0x1, (status >> 1) & 0x1, (status >> 2) & 0x3f, fenced, suspect, (status >> 8) & 0x1, park_fail,
-                cerf, readw((uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_cerf_fb_en_addr())),
-                bingo_cerf_fb_evt(),
-                readw((uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_bingo_risk_addr())),
-                bingo_replay_blocked());
-#if BINGO_TEST_CFG && defined(BINGO_C6_SW_CERF)
-    printf_safe("Chip(%x, %x): [Host] C6 cerf_fb_mode=%d poll_cycles=%d sw_writes=%d sw_evt=0x%x\r\n",
-                get_current_chip_loc_x(), get_current_chip_loc_y(), bingo_test_cfg.cerf_fb_mode,
-                bingo_test_cfg.cerf_poll_cycles, c6_sw_writes, c6_sw_evt);
-#endif
+    printf_safe("Chip(%x, %x): [Host] Bingo status: replay_stuck=%d remote_done_mismatch=%d link_error=%d fenced=0x%x dead_suspect=0x%x remote_timeout=%d replay_blocked=0x%x\r\n",
+                get_current_chip_loc_x(), get_current_chip_loc_y(), status & 0x1,
+                (status >> 1) & 0x1, (status >> 2) & 0x3f, fenced, suspect,
+                (status >> 8) & 0x1, bingo_replay_blocked());
 }
 
 uint32_t bingo_hw_scheduler(uint64_t* host_arg_list, uint64_t* host_kernel_list, int32_t* global_task_id_to_host_task_id){
@@ -1085,9 +881,6 @@ uint32_t bingo_hw_scheduler(uint64_t* host_arg_list, uint64_t* host_kernel_list,
     while (1) {
         // 1. First read the ready queue
         BINGO_TRACE_MARKER(BINGO_TRACE_MGR_GET_READY_START);
-#if BINGO_TEST_CFG && defined(BINGO_C6_SW_CERF)
-        bingo_c6_sw_cerf_wait();
-#endif
         current_global_task_id = bingo_hw_scheduler_get_global_task_id();
         BINGO_TRACE_MARKER(BINGO_TRACE_MGR_GET_READY_END);
         // 2. Then we get the host task id from the global task id
@@ -1154,10 +947,6 @@ uint32_t bingo_hw_scheduler(uint64_t* host_arg_list, uint64_t* host_kernel_list,
     }
     // Whatever ended the loop, report which cores the manager fenced on the way
     bingo_hw_scheduler_print_status();
-    bingo_evlog_print();
-#ifdef BINGO_PM_COUNT_LOG
-    bingo_pm_count_print();
-#endif
     return err;
 }
 

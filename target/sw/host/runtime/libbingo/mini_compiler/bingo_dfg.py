@@ -1,7 +1,6 @@
 # Fanchen Kong <fanchen.kong@kuleuven.be>
 
 import os
-import json
 import subprocess
 import sys
 import warnings
@@ -29,10 +28,7 @@ except ImportError:
 
 from bingo_utils import DiGraphWrapper
 from bingo_node import BingoNode
-from bingo_sdc import DmrSupport
-from bingo_fence_fb import fence_fb_types
 from bingo_gemm_recovery import GemmRecoveryPair
-import bingo_cost
 from bingo_mem_handle import BingoMemAlloc, BingoMemAllocView, BingoMemSymbol, BingoMemFixedAddr
 from bingo_kernel_args import (
     BingoKernelArgs,
@@ -172,7 +168,7 @@ _REPLAY_SAFETY_KERNELS = {
 }
 
 
-class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
+class BingoDFG(DiGraphWrapper[BingoNode]):
     """Data Flow Graph (DFG) for Bingo."""
 
     def __init__(self,
@@ -204,35 +200,7 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
         # Node ID counter
         # Make sure the node id is starts from 0
         self.id = -1
-        self._next_cerf_group = 0
-        self._gating_cerf_mappings: dict = {}  # gating_node → {expert_idx: cerf_group_id}
-        # Same slot/type table as BINGO_CORE_TYPE_ID in generated occamy.h.
-        # Only required by CERF fallback; existing graphs do not consult it.
         self.core_type_ids = dict(core_type_ids or {})
-        # Platform discovery is only for A7 classification, not replay/fallback.
-        self._wd_type_ids = dict(core_type_ids or {})
-        if core_type_ids is None and os.environ.get("BINGO_PLATFORM_CFG"):
-            from bingo_platform import parse_bingo_core_type_ids
-            self._wd_type_ids = parse_bingo_core_type_ids(os.environ["BINGO_PLATFORM_CFG"])
-        # Compile-time task-time estimates (bingo_cost.py), only with the environment
-        # variable BINGO_TASK_TIME=1 (common.mk sets it for images built with
-        # -DBINGO_TASK_TIME): without it the generated code does not change.
-        self.task_time = os.environ.get("BINGO_TASK_TIME") == "1"
-        self._task_time_platform = None
-        if self.task_time and os.environ.get("BINGO_PLATFORM_CFG"):
-            from bingo_platform import parse_task_time_platform
-            found = parse_task_time_platform(os.environ["BINGO_PLATFORM_CFG"])
-            self._task_time_platform = bingo_cost.platform_name(
-                found["num_clusters"], found["num_cores"], found["tick_ps"])
-        self._cerf_fallbacks: list[tuple[BingoNode, BingoNode]] = []
-        self._cerf_group_fallbacks: list[tuple[BingoNode, BingoNode]] = []
-        self._cerf_fallback_table: dict = {}
-        self._cerf_fallback_nodes: set[BingoNode] = set()
-        self._host_fallbacks: dict[BingoNode, BingoNode] = {}
-        self._host_fallback_masks: dict[int, tuple[int, int]] = {}
-        self._auto_host_fallback_types: set[tuple[int, int]] = set()
-        self._auto_host_fallback_report: list[dict] = []
-        self._init_dmr()
         self._gemm_recovery = None
         self.allow_unsafe_replay = allow_unsafe_replay
         self._unsafe_replay_warned: set[BingoNode] = set()
@@ -288,472 +256,22 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
         # Add the node to the graph and the lookup dictionaries
         self.add_node(node_obj)
     def bingo_add_edge(self, from_node_obj: BingoNode, to_node_obj: BingoNode, cond: bool = False, cond_dic: dict = None) -> None:
-        """Add an edge to the DFG.
+        """Add an unconditional dependency to the hardware graph."""
+        if cond or cond_dic is not None:
+            raise ValueError("Conditional edges are unsupported by the replay/remap manager")
+        self.add_edge(from_node_obj, to_node_obj)
 
-        Args:
-            cond: If True, marks this as a conditional execution edge.
-            cond_dic: Dict with gating policy. Implies cond=True. Keys:
-                mode: 'top_k' | 'threshold' | 'static' | 'custom'
-                k: int (for top_k), threshold: float (for threshold), etc.
-        """
-        if cond_dic is not None:
-            cond = True
-        self.add_edge(from_node_obj, to_node_obj, cond=cond, cond_dic=cond_dic or {})
+    # Older workload descriptions can diagnose the removed hardware at registration.
+    def _requires_conditional_execution(self, *args, **kwargs):
+        raise ValueError("This workload requires conditional execution, which the replay/remap manager does not support")
 
-    def bingo_add_cerf_fallback(self, primary: BingoNode, backup: BingoNode) -> None:
-        """Register representative nodes, resolving their groups after CERF compilation.
-
-        Pass core_type_ids=parse_bingo_core_type_ids(platformcfg) to BingoDFG
-        so conflicts and same-type backups can be checked against the hardware.
-        """
-        if primary not in self or backup not in self:
-            raise ValueError("CERF fallback representatives must belong to this DFG")
-        if primary is backup:
-            raise ValueError("CERF fallback needs distinct primary and backup nodes")
-        if primary.assigned_chiplet_id != backup.assigned_chiplet_id:
-            raise ValueError("CERF fallback groups must be on the same chiplet")
-        pair = (primary, backup)
-        if pair not in self._cerf_fallbacks:
-            self._cerf_fallbacks.append(pair)
-
-    def _validate_host_fallback(self, node: BingoNode) -> int:
-        if node not in self:
-            raise ValueError("Host fallback node must belong to this DFG")
-        if self.num_chiplets != 1 or not self.is_host_as_acc:
-            raise ValueError("Host fallback requires a single chiplet and is_host_as_acc=True")
-        if (node.assigned_chiplet_id not in self.chiplet_ids
-                or not 0 <= node.assigned_cluster_id < self.num_clusters_per_chiplet
-                or not 0 <= node.assigned_core_id < self.num_cores_per_cluster - 1):
-            raise ValueError("Host fallback requires an assigned device slot")
-        if (node.node_type != "normal" or node.cond_exec_en
-                or node._gating_node is not None or node.cerf_write_groups
-                or any(data.get("cond", False) for _, _, data in
-                       list(self.in_edges(node, data=True)) + list(self.out_edges(node, data=True)))):
-            raise ValueError("Host fallback requires an ordinary unconditional device task")
-        key = (node.kernel_name, type(node.kernel_args))
-        if key == ("__snax_bingo_kernel_int32_add", SnaxBingoKernelInt32AddArgs):
-            _validate_host_add(node.kernel_args)
-        if self._node_no_replay(node):
-            raise ValueError("Host fallback cannot replay a non-idempotent task (overlap or explicit marking)")
-        if key not in _HOST_FALLBACK_KERNELS:
-            raise ValueError(f"Host fallback kernel/args not whitelisted: {node.kernel_name}")
-        type_id = self.core_type_ids.get((node.assigned_cluster_id, node.assigned_core_id))
-        if not isinstance(type_id, int) or not 0 < type_id < 32:
-            raise ValueError("Host fallback needs a nonzero core_type_ids entry for its device slot")
-        host_slot = (0, self.num_cores_per_cluster - 1)
-        if self.core_type_ids.get(host_slot) != 0:
-            raise ValueError("Host fallback host slot must have core type 0")
-        for other in self._host_fallbacks:
-            if other is not node and self.core_type_ids.get(
-                    (other.assigned_cluster_id, other.assigned_core_id)) == type_id \
-                    and (node.assigned_chiplet_id, type_id) not in self._auto_host_fallback_types:
-                raise ValueError("Only one host fallback per (chip, type) is supported")
-        self._validate_host_fallback_type(node.assigned_chiplet_id, type_id)
-
-        _HOST_FALLBACK_KERNELS[key][3](node.kernel_args)
-        return type_id
-
-    def _validate_host_fallback_type(self, chip: int, type_id: int) -> None:
-        """Type conflicts are errors, not per-node eligibility failures."""
-        if (chip, type_id) in self._sdc_types:
-            raise ValueError("Host fallback conflicts with DMR for this type")
-        for primary, backup in self._cerf_fallbacks:
-            if self._host_fallbacks.get(primary) is backup:
-                continue
-            if (primary.assigned_chiplet_id == chip
-                    and self.core_type_ids.get(
-                        (primary.assigned_cluster_id, primary.assigned_core_id)) == type_id):
-                raise ValueError("Host fallback conflicts with a handwritten CERF fallback for this type")
-        for primary, _ in self._cerf_group_fallbacks:
-            members = [primary]
-            if primary.cond_exec_en:
-                members += [n for n in self.node_list if n.cond_exec_en
-                            and n.assigned_chiplet_id == primary.assigned_chiplet_id
-                            and n.cond_exec_group_id == primary.cond_exec_group_id]
-            if any(n.assigned_chiplet_id == chip
-                   and self.core_type_ids.get(
-                       (n.assigned_cluster_id, n.assigned_core_id)) == type_id
-                   for n in members):
-                raise ValueError("Host fallback conflicts with a handwritten CERF group fallback")
-
-    def bingo_add_cerf_group_fallback(self, primary_group: BingoNode,
-                                     backup_group: BingoNode) -> None:
-        """Register group representatives; protect every nonzero device type.
-
-        Groups resolve after router compilation, as with bingo_add_cerf_fallback.
-        Every ordinary device member protects its slot using the P7c ordering,
-        exit and substitute rules. Dummy descriptors and type 0 are excluded.
-        """
-        if primary_group not in self or backup_group not in self:
-            raise ValueError("CERF fallback representatives must belong to this DFG")
-        if primary_group is backup_group:
-            raise ValueError("CERF fallback needs distinct primary and backup nodes")
-        if primary_group.assigned_chiplet_id != backup_group.assigned_chiplet_id:
-            raise ValueError("CERF fallback groups must be on the same chiplet")
-        pair = (primary_group, backup_group)
-        if pair not in self._cerf_group_fallbacks:
-            self._cerf_group_fallbacks.append(pair)
-
-    def bingo_auto_host_fallback(self, chip: int, core_type: int) -> list[BingoNode]:
-        """Opt in to shared gp/gh B1 pairs for all eligible tasks of one type.
-
-        Return selected backups in user-node order. Noneligible tasks are
-        skipped with reasons in host_fallback_report.json. Manual registrations
-        before or after this opt-in share gp/gh and the same ordering rules.
-        Handwritten CERF and group fallback conflicts for this type raise
-        ValueError, even when no individual task is eligible.
-        For the selected primaries P of this (chip, type), each primary precedes
-        its backup. User edges within P are mirrored between backups, never
-        from a backup to a selected primary. External predecessors also precede
-        the backup; external consumers wait for both primary and backup. No
-        group-level sink-to-source edges are added in automatic mode.
-        The logical contract is at least once, allowing idempotent rewrites:
-        a completed primary may run its delayed backup after shared gh flips,
-        but only after primary DONE, with whitelisted kernels, no input/output
-        overlap and no A4 marking. This is not strict primary/backup exclusion.
-        Partial DMA writes and post-fence late writes remain outside B1's model.
-        Descriptor order prioritizes selected primaries and all their ancestors.
-        The same stable topological rule drives sequencing, dummy passes, tags
-        and emission; legacy modes retain their original order.
-        Without this opt-in, the legacy explicit single-task API is unchanged.
-        """
-        if chip not in self.chiplet_ids or type(core_type) is not int or not 0 < core_type < 32:
-            raise ValueError("Automatic host fallback needs an existing chip and a nonzero core type")
-        self._validate_host_fallback_type(chip, core_type)
-        self._auto_host_fallback_types.add((chip, core_type))
-        candidates, skipped = [], {}
-        original_nodes = [n for n in self.node_list if n not in self._host_fallbacks.values()]
-        for node in original_nodes:
-            if (node.assigned_chiplet_id != chip or self.core_type_ids.get(
-                    (node.assigned_cluster_id, node.assigned_core_id)) != core_type):
-                continue
-            try:
-                self._validate_host_fallback(node)
-                candidates.append(node)
-            except ValueError as error:
-                skipped[node] = str(error)
-        # Apply the protected-slot suffix check to the entire candidate set.
-        # Removing a late ineligible task may invalidate earlier candidates.
-        topo = list(nx.topological_sort(self))
-        changed = True
-        while changed:
-            changed = False
-            selected = set(candidates)
-            for primary in list(candidates):
-                late = [n for n in topo[topo.index(primary) + 1:]
-                        if (n.assigned_chiplet_id, n.assigned_cluster_id, n.assigned_core_id)
-                        == (primary.assigned_chiplet_id, primary.assigned_cluster_id,
-                            primary.assigned_core_id)
-                        and n.kernel_name and n not in selected
-                        and n.kernel_name not in _EXIT_KERNELS]
-                if late:
-                    skipped[primary] = "Protected slot has mandatory suffix outside selected primaries: " + \
-                        ", ".join(n.node_name for n in late)
-                    candidates.remove(primary)
-                    changed = True
-        backups = [self.bingo_add_host_fallback(n) for n in candidates]
-        self._auto_host_fallback_report = [
-            row for row in self._auto_host_fallback_report
-            if (row["chip"], row["core_type"]) != (chip, core_type)]
-        for node in original_nodes:
-            if node in candidates or node in skipped:
-                self._auto_host_fallback_report.append(dict(
-                    chip=chip, core_type=core_type, node_id=node.node_id,
-                    node_name=node.node_name, selected=node in candidates,
-                    reason=skipped.get(node, ""),
-                    backup_id=self._host_fallbacks[node].node_id if node in candidates else None))
-        return backups
-
-    def bingo_add_host_fallback(self, node: BingoNode) -> BingoNode:
-        """Protect one whitelisted task with an equivalent type-0 host task.
-
-        The compiler shares the source and output handles, orders the backup
-        before all consumers, and registers the CERF fallback. Repeated calls
-        for the same node return the same backup. Only single-offload,
-        pre-kernel fault injection is covered: not a DMA stuck after partial
-        writes or late writes after fencing. Live substitutes replay first;
-        host fallback requires this type to become stuck/rejected.
-        """
-        if node in self._host_fallbacks:
-            return self._host_fallbacks[node]
-        self._validate_host_fallback(node)
-        kernel, args_type, fields, _ = _HOST_FALLBACK_KERNELS[(node.kernel_name, type(node.kernel_args))]
-        args = node.kernel_args
-        backup = BingoNode(
-            node.assigned_chiplet_id, 0, self.num_cores_per_cluster - 1,
-            node_name=f"__host_fallback_{node.node_name}", kernel_name=kernel,
-            kernel_args=args_type(**{target: getattr(args, source) for target, source in fields.items()}))
-        self.bingo_add_node(backup)
-        self._host_fallbacks[node] = backup
-        return backup
-
-    def _expand_host_fallbacks(self) -> None:
-        """Read the final user edges before entry/exit insertion."""
-        for chip, type_id in self._auto_host_fallback_types:
-            self._validate_host_fallback_type(chip, type_id)
-        edges = {primary: (list(self.predecessors(primary)), list(self.successors(primary)))
-                 for primary in self._host_fallbacks}
-        selected = {}
-        for primary in self._host_fallbacks:
-            key = (primary.assigned_chiplet_id, self.core_type_ids.get(
-                (primary.assigned_cluster_id, primary.assigned_core_id)))
-            selected.setdefault(key, set()).add(primary)
-        for primary, backup in self._host_fallbacks.items():
-            self._validate_host_fallback(primary)
-            if backup not in self:
-                raise ValueError("Generated host fallback was removed from the DFG")
-            key = (primary.assigned_chiplet_id, self.core_type_ids.get(
-                (primary.assigned_cluster_id, primary.assigned_core_id)))
-            automatic = key in self._auto_host_fallback_types
-            for pred in edges[primary][0]:
-                if automatic and pred in selected[key]:
-                    self.bingo_add_edge(self._host_fallbacks[pred], backup)
-                else:
-                    self.bingo_add_edge(pred, backup)
-            for succ in edges[primary][1]:
-                if not automatic or succ not in selected[key]:
-                    self.bingo_add_edge(backup, succ)
-            if automatic:
-                self.bingo_add_edge(primary, backup)
-        if self._host_fallbacks and not nx.is_directed_acyclic_graph(self):
-            raise ValueError("Host fallback expansion would create a cycle")
-
-    def _bingo_topological_order(self) -> list[BingoNode]:
-        """Stable D-union-P-first order, only for opt-in automatic pairs.
-
-        Recompute the ancestor closure after graph transforms, including dummy
-        nodes. Moving an ancestor-closed set to the front preserves every edge
-        and the original relative order within both partitions.
-        """
-        topo = list(nx.topological_sort(self))
-        primaries = {
-            n for n in self._host_fallbacks
-            if (n.assigned_chiplet_id, self.core_type_ids.get(
-                (n.assigned_cluster_id, n.assigned_core_id)))
-            in self._auto_host_fallback_types}
-        priority = set(primaries)
-        primaries.update(self._sdc_pairs)
-        priority.update(primaries)
-        for primary in primaries:
-            priority.update(nx.ancestors(self, primary))
-        return [n for n in topo if n in priority] + [n for n in topo if n not in priority]
-
-    def _compile_host_fallbacks(self) -> None:
-        """Reserve private groups after manual groups and routers, then use P7c."""
-        for chip, type_id in self._auto_host_fallback_types:
-            self._validate_host_fallback_type(chip, type_id)
-        shared_groups = {}
-        for primary, backup in self._host_fallbacks.items():
-            self._validate_host_fallback(primary)
-            key = (primary.assigned_chiplet_id, self.core_type_ids[
-                (primary.assigned_cluster_id, primary.assigned_core_id)])
-            if key not in shared_groups:
-                shared_groups[key] = (self._alloc_cerf_group(), self._alloc_cerf_group())
-            gp, gh = shared_groups[key]
-            controlled = (1 << gp) | (1 << gh)
-            for node in self.node_list:
-                mask = getattr(node.kernel_args, "cerf_controlled_mask", 0)
-                written = sum(1 << g for g in set(node.cerf_write_groups))
-                if (mask | written) & controlled:
-                    raise ValueError("A gating node controls private host fallback groups")
-            for node, group in ((primary, gp), (backup, gh)):
-                node.cond_exec_en = True
-                node.cond_exec_group_id = group
-                node.cond_exec_invert = False
-            chip = primary.assigned_chiplet_id
-            old_mask, old_value = self._host_fallback_masks.get(chip, (0, 0))
-            self._host_fallback_masks[chip] = (old_mask | controlled, old_value | (1 << gp))
-            self.bingo_add_cerf_fallback(primary, backup)
-
-    @staticmethod
-    def _cerf_slot(node):
-        return (node.assigned_chiplet_id, node.assigned_cluster_id, node.assigned_core_id)
-
-    def _cerf_core_type(self, node) -> int:
-        key = (node.assigned_cluster_id, node.assigned_core_id)
-        if key not in self.core_type_ids:
-            raise ValueError(f"Missing core_type_ids for CERF fallback slot {self._cerf_slot(node)}")
-        value = self.core_type_ids[key]
-        if not isinstance(value, int) or not 0 <= value < 32:
-            raise ValueError(f"CERF fallback core type {value} does not fit its 32-bit mask")
-        return value
-
-    def _cerf_fallback_pairs(self) -> list:
-        """(primary, backup) per explicit fallback, then one per member of each group fallback."""
-        pairs = list(self._cerf_fallbacks)
-        for primary, backup in self._cerf_group_fallbacks:
-            if not primary.cond_exec_en or not backup.cond_exec_en:
-                raise ValueError("CERF group fallback representatives need CERF groups")
-            members = [n for n in self.node_list
-                       if n.assigned_chiplet_id == primary.assigned_chiplet_id
-                       and n.cond_exec_en and n.cond_exec_group_id == primary.cond_exec_group_id
-                       and n.node_type != "dummy"
-                       and n.kernel_name not in _EXIT_KERNELS
-                       and self._cerf_core_type(n) != 0]
-            pairs.extend((n, backup) for n in members if (n, backup) not in pairs)
-        return pairs
-
-    def _plan_cerf_fallbacks(self, pairs: list) -> dict:
-        """Validate every pair and collect what the fallbacks need, without changing the DFG:
-        the table entry per (chip, type), the protected slot of each primary, the ordering
-        edges from each primary branch to its backup, and the possible substitute slots."""
-        slot = self._cerf_slot
-        plan = dict(table={}, protected={}, fallback_nodes=set(), backup_nodes=set(),
-                    ordering_edges=[], same_type_backups=[],
-                    substitutes={})  # slot -> (primary group, primary nodes)
-        table, protected, substitutes = plan["table"], plan["protected"], plan["substitutes"]
-        for primary, backup in pairs:
-            if primary not in self or backup not in self:
-                raise ValueError("CERF fallback representatives must belong to this DFG")
-            if primary.assigned_chiplet_id != backup.assigned_chiplet_id:
-                raise ValueError("CERF fallback groups must be on the same chiplet")
-            for node in (primary, backup):
-                if (not node.cond_exec_en or node.cond_exec_invert
-                        or not 0 <= node.cond_exec_group_id < 32):
-                    raise ValueError(f"CERF fallback node '{node.node_name}' needs a non-inverted CERF group")
-            clear, set_group = primary.cond_exec_group_id, backup.cond_exec_group_id
-            if clear == set_group:
-                raise ValueError("CERF fallback primary and backup need distinct groups")
-            chip = primary.assigned_chiplet_id
-            type_id = self._cerf_core_type(primary)
-            key = (chip, type_id)
-            if key in table and table[key][2:] != (clear, set_group):
-                raise ValueError(f"Conflicting CERF fallback entries for chip {chip} core type {type_id}")
-            table.setdefault(key, (primary.assigned_cluster_id, primary.assigned_core_id,
-                                   clear, set_group))
-            if slot(primary) in protected and protected[slot(primary)] != clear:
-                raise ValueError(f"Conflicting CERF fallback groups for protected slot {slot(primary)}")
-            protected[slot(primary)] = clear
-
-            groups = [
-                [n for n in self.node_list if n.assigned_chiplet_id == chip
-                 and n.cond_exec_en and n.cond_exec_group_id == group]
-                for group in (clear, set_group)
-            ]
-            for nodes in groups:
-                if any(n.cond_exec_invert for n in nodes):
-                    raise ValueError("CERF fallback groups cannot contain inverted tasks")
-                # Disabling the backup's SW guard is only sound for a dedicated
-                # expert group, not multiple experts sharing a hardware group.
-                owners = {(n._gating_node, n._cond_node_index) for n in nodes
-                          if n._gating_node is not None}
-                if len(owners) > 1:
-                    raise ValueError("CERF fallback requires dedicated groups, not shared expert groups")
-            primary_nodes, backups = groups
-            if any(self._node_no_replay(n) for n in primary_nodes):
-                warnings.warn(
-                    f"CERF primary group {clear} contains non-idempotent tasks; "
-                    "the backup must not read the primary output",
-                    UserWarning, stacklevel=3)
-            primary_set, backup_set = set(primary_nodes), set(backups)
-            sinks = [n for n in primary_nodes if not any(s in primary_set for s in self.successors(n))]
-            sources = [n for n in backups if not any(p in backup_set for p in self.predecessors(n))]
-            if (self._host_fallbacks.get(primary) is backup
-                    and (chip, type_id) in self._auto_host_fallback_types):
-                plan["ordering_edges"].append((primary, backup))
-            else:
-                plan["ordering_edges"].extend((sink, source) for sink in sinks for source in sources)
-            plan["fallback_nodes"].update(primary_set | backup_set)
-            plan["backup_nodes"].update(backup_set)
-            if any(self._cerf_core_type(n) == type_id for n in backups):
-                plan["same_type_backups"].append(primary.node_name)
-            # Possible substitutes: the other slots of this type on the chip
-            # that hold no backup task. When one of them dies too, holding the
-            # primary's tasks, the type is stuck and the CERF must also skip
-            # its own exit, or that exit blocks the exit chain. Type 0 slots
-            # never substitute each other.
-            if type_id != 0:
-                backup_slots = {slot(n) for n in backups}
-                for (cluster, core), other_type in self.core_type_ids.items():
-                    other = (chip, cluster, core)
-                    if other_type != type_id or other == slot(primary) or other in backup_slots:
-                        continue
-                    if other in substitutes and substitutes[other][0] != clear:
-                        raise ValueError(f"Conflicting CERF fallback groups for substitute slot {other}")
-                    substitutes.setdefault(other, (clear, primary_nodes))
-
-        for sub_slot, (group, _) in substitutes.items():
-            if sub_slot in protected and protected[sub_slot] != group:
-                raise ValueError(f"Conflicting CERF fallback groups for protected slot {sub_slot}")
-        return plan
-
-    def _check_cerf_fallback_order(self, plan: dict) -> list:
-        """With the ordering edges added: still a DAG, and nothing outside the primary's group
-        follows the primary branch on its protected slot (except the exit). Returns the
-        substitutes with tasks that do not precede the primary branch (only warned about:
-        without the fallback the second death stalls as well)."""
-        slot = self._cerf_slot
-        preview = nx.DiGraph(self)
-        preview.add_edges_from(plan["ordering_edges"])
-        if not nx.is_directed_acyclic_graph(preview):
-            raise ValueError("CERF fallback branch ordering would create a cycle")
-        topo = list(nx.topological_sort(preview))
-        for protected_slot, group in plan["protected"].items():
-            first = next(i for i, n in enumerate(topo)
-                         if slot(n) == protected_slot and n.cond_exec_en
-                         and n.cond_exec_group_id == group)
-            for node in topo[first + 1:]:
-                if slot(node) != protected_slot or not node.kernel_name:
-                    continue
-                if node.kernel_name in _EXIT_KERNELS:
-                    continue
-                if not node.cond_exec_en or node.cond_exec_group_id != group or node.cond_exec_invert:
-                    raise ValueError(
-                        f"Task '{node.node_name}' on protected slot {protected_slot} "
-                        f"follows the primary branch outside CERF group {group}")
-        late_substitutes = []
-        for sub_slot, (group, primary_nodes) in plan["substitutes"].items():
-            before = set().union(*(nx.ancestors(preview, n) for n in primary_nodes))
-            late = [n.node_name for n in self.node_list
-                    if slot(n) == sub_slot and n.kernel_name and n.kernel_name not in _EXIT_KERNELS
-                    and n not in before
-                    and not (n.cond_exec_en and n.cond_exec_group_id == group
-                             and not n.cond_exec_invert)]
-            if late:
-                late_substitutes.append((sub_slot, late))
-        return late_substitutes
-
-    def _apply_cerf_fallbacks(self, plan: dict) -> None:
-        """Add the ordering edges, gate the exits of protected and substitute slots with
-        the primary's group, and leave the backup branch to CERF alone."""
-        for source, target in plan["ordering_edges"]:
-            if not self.has_edge(source, target):
-                self.bingo_add_edge(source, target)
-        exit_groups = {**{s: g for s, (g, _) in plan["substitutes"].items()}, **plan["protected"]}
-        for node in self.node_list:
-            if self._cerf_slot(node) in exit_groups and node.kernel_name in _EXIT_KERNELS:
-                node.cond_exec_en = True
-                node.cond_exec_group_id = exit_groups[self._cerf_slot(node)]
-                node.cond_exec_invert = False
-        # The router selected the primary, so its activation array still says
-        # "skip backup" after a hardware fallback. CERF alone gates that branch.
-        for node in plan["backup_nodes"]:
-            node._gating_node = None
-            node._cond_node_index = None
-            if node.kernel_args:
-                node.kernel_args._gating_sp_c_expr = None
-                node.kernel_args._cond_node_index = None
-        self._cerf_fallback_table = plan["table"]
-        self._cerf_fallback_nodes = plan["fallback_nodes"]
-
-    def _compile_cerf_fallbacks(self) -> None:
-        """Add branch ordering, guard protected exits and build one table per chip."""
-        if not self._cerf_fallbacks and not self._cerf_group_fallbacks:
-            return
-        plan = self._plan_cerf_fallbacks(self._cerf_fallback_pairs())
-        late_substitutes = self._check_cerf_fallback_order(plan)
-        self._apply_cerf_fallbacks(plan)
-        for name in plan["same_type_backups"]:
-            warnings.warn(
-                f"CERF fallback for '{name}' has a same-type backup; reachable "
-                "substitution levels can select it as a substitute and prevent degradation",
-                UserWarning, stacklevel=2)
-        for sub_slot, late in late_substitutes:
-            warnings.warn(
-                f"CERF fallback: tasks {late} on possible substitute slot {sub_slot} do not "
-                "precede the primary branch; if both cores of its type die, the fallback stalls",
-                UserWarning, stacklevel=2)
-
+    bingo_define_conditional_region = _requires_conditional_execution
+    bingo_add_cerf_fallback = _requires_conditional_execution
+    bingo_add_cerf_group_fallback = _requires_conditional_execution
+    bingo_add_host_fallback = _requires_conditional_execution
+    bingo_auto_host_fallback = _requires_conditional_execution
+    bingo_add_dmr = _requires_conditional_execution
+    bingo_auto_dmr = _requires_conditional_execution
 
     def bingo_insert_node_between(self, from_node_obj: BingoNode, to_node_obj: BingoNode, new_node_obj: BingoNode) -> None:
         """Insert a new node between two existing nodes in the DFG."""
@@ -896,8 +414,7 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
         #                      |
         #                      v
         #                    gemm(Cl1)
-        for cur_node in (self._bingo_topological_order()
-                         if self._auto_host_fallback_types else self.node_list):
+        for cur_node in self.node_list:
             # First find all the successors
             succs_list = [
                 succ for succ in self.successors(cur_node)
@@ -1022,8 +539,7 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
         insert N-1 dummy_check nodes, each consuming one core's signal.
         The final normal task checks only the last remaining core.
         '''
-        for cur_node in (self._bingo_topological_order()
-                         if self._auto_host_fallback_types else self.node_list):
+        for cur_node in self.node_list:
             preds_list = [
                 pred for pred in self.predecessors(cur_node)
             ]
@@ -1114,7 +630,7 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
         """
         from collections import defaultdict
 
-        topo_order = self._bingo_topological_order()
+        topo_order = list(nx.topological_sort(self))
 
         # Group nodes by their (chiplet, cluster, core) assignment
         core_groups: dict[tuple, list[BingoNode]] = defaultdict(list)
@@ -1139,10 +655,10 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
         return edges_added
 
     def bingo_assign_normal_node_dep_check_info(self) -> None:
-        """Assign the dep check info for normal and gating nodes."""
+        """Assign the dep check info for executing nodes."""
         # Iterate over all nodes in the graph
         for cur_node in self.node_list:
-            if cur_node.node_type in ("normal", "gating"):
+            if cur_node.node_type == "normal":
                 # Find predecessors
                 # And not dummy check
                 preds = [
@@ -1166,10 +682,10 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
                           f"dep_check_enable=False")
 
     def bingo_assign_normal_node_dep_set_info(self) -> None:
-        """Assign the dep set info for normal and gating nodes."""
+        """Assign the dep set info for executing nodes."""
         # Iterate over all nodes in the graph
         for cur_node in self.node_list:
-           if cur_node.node_type in ("normal", "gating"):
+           if cur_node.node_type == "normal":
                 # Find succs
                 # And not dummy set
                 succs = [
@@ -1235,7 +751,7 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
         order the chain cover uses) and _dep_tag_cover_cells (the local tags).
         """
         max_tags = 1 << tag_width
-        topo = self._bingo_topological_order()
+        topo = list(nx.topological_sort(self))
         pos = {n: i for i, n in enumerate(topo)}
         cells, set_edges = self._dep_tag_cells()
         bcast, bcast_landing = self._dep_tag_broadcasts(set_edges)
@@ -1399,53 +915,6 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
     # ----------------------------------------------------------------
     # DARTS Tier 1: Conditional Execution Compilation
     # ----------------------------------------------------------------
-    def _alloc_cerf_group(self, hint: str = "") -> int:
-        """Allocate the next CERF group ID. Raises on overflow (>31)."""
-        gid = self._next_cerf_group
-        self._next_cerf_group += 1
-        if gid >= 32:
-            raise ValueError(
-                f"CERF group overflow: need group {gid} but max is 31 "
-                f"(WF4 violated). {hint}")
-        return gid
-
-    def bingo_compile_conditional_regions(self) -> dict:
-        """Compile conditional edges into CERF group assignments.
-
-        Also validates that all nodes have valid core assignments
-        (catches missing ``bingo_auto_assign()`` calls).
-
-        Scans every edge for the ``cond`` attribute set by
-        ``bingo_add_edge(..., cond=True)``.  For each gating node (a node
-        with at least one outgoing conditional edge):
-
-        1. Collect the set of conditional targets.
-        2. Build an undirected subgraph of *unconditional* edges among those
-           targets and find connected components — targets connected by
-           unconditional edges share one CERF group.
-        3. Assign one CERF group per component and annotate the target nodes.
-        4. Promote the gating node to ``node_type="gating"`` and record its
-           ``cerf_write_groups``.
-
-        Must be called **before** the dummy-node transforms.
-
-        Returns:
-            dict mapping each conditionally-gated BingoNode to its CERF
-            group id.  Also stored in ``self._node_to_cerf_group``.
-        """
-        self._check_core_assignments()
-        gating_to_targets = self._conditional_targets()
-        if not gating_to_targets:
-            self._node_to_cerf_group = {}
-            return {}
-        self._check_no_gated_gating(gating_to_targets)
-        inserted_gating_nodes = self._insert_gating_nodes(gating_to_targets)
-        self._check_conditional_well_formed(gating_to_targets)
-        node_to_group = self._assign_cerf_groups(gating_to_targets)
-        self._node_to_cerf_group = node_to_group
-        self._fill_gating_kernel_args(inserted_gating_nodes, gating_to_targets)
-        return node_to_group
-
     def _check_core_assignments(self) -> None:
         unassigned = [n for n in self.node_list if n.assigned_core_id < 0]
         if unassigned:
@@ -1458,324 +927,10 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
                 f"explicit (chiplet, cluster, core) in BingoNode()."
             )
 
-    def _conditional_targets(self) -> dict:
-        """Step 1: gating node -> the targets of its conditional edges."""
-        gating_to_targets: dict[BingoNode, set[BingoNode]] = {}
-        for u, v, data in self.edges(data=True):
-            if data.get("cond", False):
-                gating_to_targets.setdefault(u, set()).add(v)
-        return gating_to_targets
-
-    @staticmethod
-    def _check_no_gated_gating(gating_to_targets: dict) -> None:
-        """A CERF-gated node must not be the source of new cond edges.
-
-        If node X is a conditional target (will be CERF-gated) and also has
-        outgoing conditional edges, the compiler would insert a gating node on
-        X's (CERF-skippable) cluster. When that cluster is inactive the gating
-        node cannot run, deadlocking all downstream targets.
-        """
-        all_cond_targets: set[BingoNode] = set()
-        for targets in gating_to_targets.values():
-            all_cond_targets.update(targets)
-        for source_node in gating_to_targets:
-            if source_node in all_cond_targets:
-                parent = next(
-                    (g.node_name for g, ts in gating_to_targets.items()
-                     if source_node in ts), "?")
-                raise ValueError(
-                    f"Node '{source_node.node_name}' has outgoing conditional "
-                    f"edges but is itself a conditional target (gated by "
-                    f"'{parent}'). The auto-inserted gating node would be "
-                    f"placed on a CERF-skippable cluster, causing a deadlock "
-                    f"when that cluster is inactive. To verify results of "
-                    f"CERF-gated computations, use post_execute_code in "
-                    f"bingo_compile_dfg() instead.")
-
-    def _insert_gating_nodes(self, gating_to_targets: dict) -> dict:
-        """Auto-insert a gating node after each source with a cond_dic; it takes over the
-        source's targets in gating_to_targets. Returns source -> (gating node, cond_dic)."""
-        inserted_gating_nodes = {}  # source_node → (gating_node, cond_dic)
-        for source_node in list(gating_to_targets.keys()):
-            # Collect cond_dic from edges (all edges from same source share config)
-            cond_dic = {}
-            for _, v, data in self.out_edges(source_node, data=True):
-                if data.get('cond', False) and data.get('cond_dic'):
-                    cond_dic = data['cond_dic']
-                    break
-
-            # Skip if no cond_dic — use legacy promote-in-place
-            if not cond_dic:
-                continue
-
-            # Create gating node on same core as source
-            gating_node = BingoNode(
-                source_node.assigned_chiplet_id,
-                source_node.assigned_cluster_id,
-                source_node.assigned_core_id,
-                node_name=f"__gating_{source_node.node_name}",
-            )
-
-            # Splice: source → gating_node → [conditional targets]
-            cond_succs = [v for v in self.successors(source_node)
-                          if self[source_node][v].get('cond', False)]
-            self.bingo_insert_node_after(source_node, gating_node,
-                                         successors_to_move=cond_succs)
-
-            inserted_gating_nodes[source_node] = (gating_node, cond_dic)
-            # Transfer target ownership from source to gating_node
-            gating_to_targets[gating_node] = gating_to_targets.pop(source_node)
-        return inserted_gating_nodes
-
-    def _check_conditional_well_formed(self, gating_to_targets: dict) -> None:
-        """WF1 acyclic, WF2 one gating source per target, WF5 gating node precedes its targets."""
-        # -- WF1: Acyclicity (only checked when conditional edges exist) ------
-        if not nx.is_directed_acyclic_graph(self):
-            raise ValueError(
-                "Conditional DFG is not a DAG — it contains a cycle. "
-                "Well-formedness condition WF1 violated."
-            )
-
-        # -- WF2: validate single-gating-source per target --------------------
-        target_to_gating: dict[BingoNode, BingoNode] = {}
-        for gating_node, targets in gating_to_targets.items():
-            for t in targets:
-                if t in target_to_gating:
-                    raise ValueError(
-                        f"Node '{t.node_name}' is conditionally gated by both "
-                        f"'{target_to_gating[t].node_name}' and "
-                        f"'{gating_node.node_name}'.  Hardware supports only "
-                        f"one CERF group per task (WF2 violated)."
-                    )
-                target_to_gating[t] = gating_node
-
-        # -- WF5: gating precedence (each gating node is ancestor of targets) -
-        for gating_node, targets in gating_to_targets.items():
-            for t in targets:
-                if not nx.has_path(self, gating_node, t):
-                    raise ValueError(
-                        f"Gating node '{gating_node.node_name}' is not an "
-                        f"ancestor of conditional target '{t.node_name}'. "
-                        f"Well-formedness condition WF5 violated."
-                    )
-
-    def _assign_cerf_groups(self, gating_to_targets: dict) -> dict:
-        """Steps 2-4: per gating node, one CERF group per connected component of its targets.
-
-        CERF group reuse: if all gating nodes are totally ordered
-        (each is an ancestor of the next), their conditional targets
-        execute at different times and can safely share group IDs.
-        The clear-before-set protocol in the gating task ensures that
-        stale group values from a previous layer are overwritten.
-        """
-        node_to_group: dict[BingoNode, int] = {}
-
-        gating_ordered = [
-            n for n in nx.topological_sort(self) if n in gating_to_targets
-        ]
-        reuse_groups = len(gating_ordered) > 1 and all(
-            nx.has_path(self, gating_ordered[i], gating_ordered[i + 1])
-            for i in range(len(gating_ordered) - 1)
-        )
-        pool_start = self._next_cerf_group
-
-        for gating_node in gating_ordered:
-            targets = gating_to_targets[gating_node]
-            gating_node.node_type = "gating"
-
-            # Reset group counter to pool start for reuse
-            if reuse_groups:
-                self._next_cerf_group = pool_start
-
-            # Build undirected graph of unconditional edges among targets
-            unc = nx.Graph()
-            unc.add_nodes_from(targets)
-            for t in targets:
-                for _, v, d in self.out_edges(t, data=True):
-                    if v in targets and not d.get("cond", False):
-                        unc.add_edge(t, v)
-                for u, _, d in self.in_edges(t, data=True):
-                    if u in targets and not d.get("cond", False):
-                        unc.add_edge(u, t)
-
-            # Sort components deterministically by lowest node_id so that
-            # expert_i always gets the same CERF group across reused layers.
-            components = sorted(
-                nx.connected_components(unc),
-                key=lambda c: min(n.node_id for n in c),
-            )
-
-            # Assign CERF groups. If more components than 32, share groups
-            # (multiple experts per CERF group — HW skip at group level,
-            # SW guard at expert level within active groups).
-            num_components = len(components)
-            max_cerf = 32 - self._next_cerf_group
-            if max_cerf <= 0:
-                max_cerf = 32  # will overflow, _alloc_cerf_group raises
-
-            if num_components <= max_cerf:
-                # Normal: 1 CERF group per component (no group sharing)
-                hint = ("Sequential gating reuse is active — "
-                        "too many experts per layer."
-                        if reuse_groups else
-                        "Consider reducing experts or making "
-                        "gating nodes sequential for reuse.")
-                # (allocated one by one as the components are annotated, as before)
-                component_gids = (self._alloc_cerf_group(hint) for _ in components)
-            else:
-                # CERF group sharing: multiple components per group.
-                # Distributes components round-robin across available groups.
-                n_groups = min(max_cerf, 32)
-                allocated_gids = [self._alloc_cerf_group(
-                    f"Sharing mode: {num_components} components across {n_groups} groups"
-                ) for _ in range(n_groups)]
-                component_gids = (allocated_gids[i % n_groups] for i in range(num_components))
-            # Assign cond_node_index to each target for SW guard
-            group_ids = []
-            for expert_idx, (component, gid) in enumerate(zip(components, component_gids)):
-                for node in component:
-                    node.cond_exec_en = True
-                    node.cond_exec_group_id = gid
-                    node.cond_exec_invert = False
-                    node._cond_node_index = expert_idx
-                    node_to_group[node] = gid
-                if gid not in group_ids:
-                    group_ids.append(gid)
-            if num_components > max_cerf:
-                print(f"CERF group sharing: {num_components} components "
-                      f"mapped to {n_groups} groups "
-                      f"({num_components/n_groups:.1f} components/group)")
-
-            gating_node.cerf_write_groups = sorted(set(
-                gating_node.cerf_write_groups + group_ids
-            ))
-            # Set gating node reference on all guarded expert nodes (for SW guard wiring)
-            for target in targets:
-                target._gating_node = gating_node
-        return node_to_group
-
-    def _fill_gating_kernel_args(self, inserted_gating_nodes: dict, gating_to_targets: dict) -> None:
-        """Kernel and arguments of each inserted gating node, by its cond_dic mode.
-
-        All modes use the unified __host_bingo_kernel_cerf_gating kernel.
-        """
-        for source_node, (gating_node, cond_dic) in inserted_gating_nodes.items():
-            cerf_controlled_mask = sum(1 << g for g in gating_node.cerf_write_groups)
-            mode_str = cond_dic.get('mode', 'static')
-
-            gating_node.kernel_name = "__host_bingo_kernel_cerf_gating"
-
-            if mode_str == 'top_k':
-                # Count total conditional targets for per-expert activation array
-                num_experts = len(gating_to_targets[gating_node])
-                cerf_gids_alloc = BingoMemAlloc(
-                    f"__cerf_gids_{source_node.node_name}",
-                    num_experts, "L3",
-                    chip_id=source_node.assigned_chiplet_id, cluster_id=0)
-                # Per-expert activation array (uint8_t[num_experts]):
-                # Gating kernel writes 1 for selected experts, 0 for others.
-                # Expert kernels read their slot via SW guard.
-                expert_activation_alloc = BingoMemAlloc(
-                    f"__cond_act_{source_node.node_name}",
-                    num_experts, "L3",
-                    chip_id=source_node.assigned_chiplet_id, cluster_id=0)
-                gating_node.kernel_args = HostBingoKernelCerfGatingArgs(
-                    mode=BINGO_GATING_MODE_TOP_K,
-                    cerf_controlled_mask=cerf_controlled_mask,
-                    top_k_or_threshold=cond_dic['k'],
-                    cerf_group_ids_addr=cerf_gids_alloc,
-                    cond_activation_addr=expert_activation_alloc,
-                )
-                gating_node._pred_source_node = source_node
-
-            elif mode_str == 'threshold':
-                gating_node.kernel_args = HostBingoKernelCerfGatingArgs(
-                    mode=BINGO_GATING_MODE_THRESHOLD,
-                    cerf_controlled_mask=cerf_controlled_mask,
-                    top_k_or_threshold=cond_dic['threshold'],
-                )
-                gating_node._pred_source_node = source_node
-
-            elif mode_str == 'static':
-                write_mask = cond_dic.get('write_mask', cerf_controlled_mask)
-                gating_node.kernel_args = HostBingoKernelCerfGatingArgs(
-                    mode=BINGO_GATING_MODE_STATIC,
-                    cerf_controlled_mask=cerf_controlled_mask,
-                    top_k_or_threshold=write_mask,
-                )
-
-            elif mode_str == 'custom':
-                gating_node.kernel_name = cond_dic['kernel_name']
-                args_cls = cond_dic.get('kernel_args_cls')
-                args_kwargs = cond_dic.get('kernel_args_kwargs', {})
-                if args_cls:
-                    gating_node.kernel_args = args_cls(
-                        cerf_controlled_mask=cerf_controlled_mask, **args_kwargs)
-
-            else:
-                raise ValueError(f"Unknown gating mode: '{mode_str}'")
-
-            # Store expert→CERF group mapping for cerf_group_ids initialization
-            self._gating_cerf_mappings[gating_node] = {
-                i: gid for i, gid in enumerate(sorted(gating_node.cerf_write_groups))
-            }
-
-    def bingo_define_conditional_region(
-        self,
-        gating_node: BingoNode,
-        guarded_nodes: list,
-        group_per_node: bool = False,
-        invert: bool = False,
-    ) -> list[int]:
-        """Define a conditional execution region controlled by a gating task.
-
-        The gating_node is marked as type 'gating' (task_type=2 in RTL).
-        When it completes on a core, the hardware writes the assigned CERF
-        groups, causing guarded_nodes to either execute or be skipped.
-
-        Args:
-            gating_node:    The node whose completion activates the CERF groups.
-            guarded_nodes:  Nodes whose execution depends on the CERF state.
-            group_per_node: If True, each guarded node gets its own CERF group
-                            (MoE: each expert independently gated).
-                            If False, all guarded nodes share one CERF group
-                            (early exit: entire stage gated together).
-            invert:         If True, guarded nodes execute when group is INACTIVE.
-
-        Returns:
-            List of assigned CERF group IDs. Length equals len(guarded_nodes)
-            when group_per_node=True, or [single_id] when False.
-        """
-        gating_node.node_type = "gating"
-
-        if group_per_node:
-            group_ids = []
-            for node in guarded_nodes:
-                gid = self._alloc_cerf_group()
-                node.cond_exec_en = True
-                node.cond_exec_group_id = gid
-                node.cond_exec_invert = invert
-                group_ids.append(gid)
-        else:
-            gid = self._alloc_cerf_group()
-            for node in guarded_nodes:
-                node.cond_exec_en = True
-                node.cond_exec_group_id = gid
-                node.cond_exec_invert = invert
-            group_ids = [gid]
-
-        gating_node.cerf_write_groups = sorted(set(
-            gating_node.cerf_write_groups + group_ids
-        ))
-        return group_ids
-
-    # ----------------------------------------------------------------
-    # Node Packing / Unpacking
-    # ----------------------------------------------------------------
     def _descriptor_fields(self) -> tuple:
         """The fields of a task descriptor from bit 0 up, as (name, width): the layout
         of bingo_hw_manager_task_desc_full_t (bingo_hw_manager_top). The A7 class bits
-        follow them (_wd_class_shift). bingo_pack_node and bingo_unpack_node both
+        follow them and are reserved. bingo_pack_node and bingo_unpack_node both
         walk this table."""
         cluster_id_width = _idx_width(self.num_clusters_per_chiplet)
         core_id_width = _idx_width(self.num_cores_per_cluster)
@@ -1785,7 +940,7 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
             ("cond_exec_invert", 1),
             ("cond_exec_group_id", 5),
             ("cond_exec_en", 1),
-            # 00 normal, 01 dummy, 10 gating, 11 normal with the replay forbidden
+            # 00 normal, 01 dummy, 10 reserved, 11 normal with the replay forbidden
             ("task_type", 2),
             ("task_id", DESC_TASK_ID_WIDTH),
             ("assigned_chiplet_id", DESC_CHIP_ID_WIDTH),
@@ -1807,182 +962,9 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
             ("is_exit", 1),
         )
 
-    def _wd_class_shift(self) -> int:
-        return sum(width for _, width in self._descriptor_fields())
-
-    def _wd_classes(self, extra_node=None, *, diagnostics=None) -> dict:
-        """Number distinct kernels separately for each chiplet and core type.
-        Task-time mode: program-wide cost buckets (_task_time_classes)."""
-        if self.task_time and self._task_time_platform is not None:
-            return self._task_time_classes(extra_node, diagnostics=diagnostics)
-        nodes = list(self.node_list)
-        if extra_node is not None and extra_node not in nodes:
-            nodes.append(extra_node)
-        groups, result = {}, {}
-        available = 64 - self._wd_class_shift() >= 3
-
-        for node in sorted(nodes, key=lambda n: n.node_id):
-            if node.wd_class is not None and (type(node.wd_class) is not int or not 0 <= node.wd_class <= 7):
-                raise ValueError("wd_class must be in 0..7")
-            slot = (node.assigned_cluster_id, node.assigned_core_id)
-            if not available:
-                result[node] = 0
-            elif node.wd_class is not None:
-                result[node] = node.wd_class
-            elif node.node_type == "dummy" or not node.kernel_name:
-                result[node] = 0
-            elif slot not in self._wd_type_ids:
-                result[node] = 0
-            else:
-                group = (node.assigned_chiplet_id, self._wd_type_ids[slot])
-                kernels = groups.setdefault(group, {})
-                if node.kernel_name not in kernels:
-                    kernels[node.kernel_name] = len(kernels) + 1
-                value = kernels[node.kernel_name]
-                result[node] = value if value <= 7 else 0
-        if diagnostics is not None:
-            for group, kernels in groups.items():
-                overflow = list(kernels)[7:]
-                if overflow:
-                    diagnostics.append(
-                        f"A7: chiplet/type {group} has more than 7 kernels; "
-                        f"class 0 for {', '.join(overflow)}")
-        return result
-
-    def _task_time_estimates(self) -> dict:
-        """Estimate of every device task (bingo_cost.estimate, bingo_cost.interval), in
-        watchdog ticks: node -> dict(cold, e_tot, e_int, own, wait, source, key). A task is
-        cold while no unconditional task of its kernel ran before it on its core in the
-        descriptor order (each core runs its tasks in that order): the first task
-        of a kernel, and every conditional one up to the first unconditional one.
-        Every task may wait on the port of a shared memory (its code in
-        bingo_cost.CODE_LEVEL, a copy's operands, bingo_cost.shared_levels) for the
-        copies of the other clusters of its chiplet that use that memory and are not
-        ordered with it in the graph: wait = the sum of their own estimates, added to
-        E_tot and E_int; no estimate when one of those copies has none."""
-        seen, out = set(), {}
-        for node in self._bingo_topological_order():
-            if not node.kernel_name or node.node_type == "dummy":
-                continue
-            slot = (node.assigned_chiplet_id, node.assigned_cluster_id, node.assigned_core_id)
-            if self._wd_type_ids.get(slot[1:], 0) == 0:
-                continue
-            cold = (slot, node.kernel_name) not in seen
-            if not node.cond_exec_en:
-                seen.add((slot, node.kernel_name))
-            family, key, work, ints = bingo_cost.node_key(node)
-            e_tot, source = bingo_cost.estimate(node.kernel_name, family, key, work, cold,
-                                                self._task_time_platform)
-            e_int = bingo_cost.interval(node.kernel_name, key, e_tot, cold, self._task_time_platform, ints)
-            out[node] = dict(cold=cold, e_tot=e_tot, e_int=e_int, own=e_tot, wait=0, source=source, key=key,
-                             levels=bingo_cost.shared_levels(node.kernel_name, key))
-        copies = [node for node, est in out.items() if est["levels"]]
-        ordered = {other: nx.descendants(self, other) | nx.ancestors(self, other) for other in copies}
-        for node, est in out.items():
-            if est["own"] is None:
-                continue
-            levels, waits = est["levels"] | {bingo_cost.CODE_LEVEL}, []
-            for other in copies:
-                if (other.assigned_chiplet_id == node.assigned_chiplet_id and
-                        other.assigned_cluster_id != node.assigned_cluster_id and
-                        levels & out[other]["levels"] and node not in ordered[other]):
-                    waits.append(out[other]["own"])
-            if None in waits:
-                est.update(e_tot=None, e_int=None, source="no estimate of a copy it may wait for on a shared port")
-            elif waits:
-                est["wait"] = sum(waits)
-                est["e_tot"] += est["wait"]
-                est["e_int"] += est["wait"]
-                est["source"] += f" + shared port {est['wait']}"
-        return out
-
-    def _task_time_classes(self, extra_node=None, *, diagnostics=None) -> dict:
-        """Task-time mode: classes are cost buckets, one numbering per core type for the
-        whole program (a replayed, remapped or imported task finds its bucket under
-        the same class on every chiplet). The tasks of a type with an estimate are
-        sorted by E_tot and cut into at most 7 - u buckets that make the largest
-        ratio bucket maximum / bucket minimum smallest (bingo_cost.buckets); the u
-        kernels with a task without estimate keep a class of their own first (no
-        table entry: they learn as before). The table entry of a bucket is its
-        largest E_tot and the largest S that still covers every task's E_int
-        (self._task_time_table: (type, class) -> (E_tot, S))."""
-        nodes = list(self.node_list)
-        if extra_node is not None and extra_node not in nodes:
-            nodes.append(extra_node)
-        available = 64 - self._wd_class_shift() >= 3
-        estimates = self._task_time_estimates()
-        result, per_type = {}, {}
-        for node in sorted(nodes, key=lambda n: n.node_id):
-            if node.wd_class is not None and (type(node.wd_class) is not int or not 0 <= node.wd_class <= 7):
-                raise ValueError("wd_class must be in 0..7")
-            slot = (node.assigned_cluster_id, node.assigned_core_id)
-            if not available:
-                result[node] = 0
-            elif node.wd_class is not None:
-                result[node] = node.wd_class
-            elif node.node_type == "dummy" or not node.kernel_name or slot not in self._wd_type_ids:
-                result[node] = 0
-            else:
-                per_type.setdefault(self._wd_type_ids[slot], []).append(node)
-        table = {}
-        for type_id, members in sorted(per_type.items()):
-            unknown = []
-            for node in members:
-                est = estimates.get(node)
-                if (est is None or est["e_tot"] is None) and node.kernel_name not in unknown:
-                    unknown.append(node.kernel_name)
-            known = [n for n in members if estimates.get(n) and estimates[n]["e_tot"] is not None]
-            if len(unknown) >= bingo_cost.CLASSES and known:
-                unknown_classes = {k: i + 1 for i, k in enumerate(unknown[:bingo_cost.CLASSES - 1])}
-            else:
-                unknown_classes = {k: i + 1 for i, k in enumerate(unknown[:bingo_cost.CLASSES])}
-            groups = bingo_cost.buckets([estimates[n]["e_tot"] for n in known],
-                                        bingo_cost.CLASSES - len(unknown_classes))
-            first = len(unknown_classes) + 1
-            for node in members:
-                est = estimates.get(node)
-                if est is None or est["e_tot"] is None:
-                    result[node] = unknown_classes.get(node.kernel_name, 0)
-                else:
-                    result[node] = first + bingo_cost.bucket_index(groups, est["e_tot"]) - 1
-            for index, group in enumerate(groups):
-                k = first + index
-                inside = [estimates[n] for n in known if result[n] == k]
-                code = bingo_cost.encode(group[-1])
-                if code == 0:
-                    continue
-                shift = bingo_cost.bucket_shift(code, [e["e_int"] for e in inside])
-                table[(type_id, k)] = (group[-1], shift)
-                if diagnostics is not None and group[-1] > 2 * group[0]:
-                    diagnostics.append(f"task time: core type {type_id} class {k} spans {group[0]} .. "
-                                       f"{group[-1]} ticks (more than 2x)")
-            if diagnostics is not None:
-                skipped = unknown[len(unknown_classes):]
-                if skipped:
-                    diagnostics.append(f"task time: core type {type_id} has more than "
-                                       f"{len(unknown_classes)} kernels without estimate; class 0 for "
-                                       f"{', '.join(skipped)}")
-        self._task_time_table = table
-        return result
-
-    def _task_time_type_bounds(self, estimates: dict) -> dict:
-        """Core type -> (E, reason): the longest estimated interval of the type's tasks
-        on every chiplet (a replay or an import runs on any core of the type), or None
-        with the reason when one of them has no estimate."""
-        out = {}
-        for node, est in estimates.items():
-            type_id = self._wd_type_ids.get((node.assigned_cluster_id, node.assigned_core_id), 0)
-            value, reason = out.get(type_id, (0, None))
-            if reason is not None:
-                continue
-            if est["e_int"] is None:
-                out[type_id] = (None, f"{node.node_name}: {est['source']}")
-            else:
-                out[type_id] = (max(value, est["e_int"]), None)
-        return out
-
     def bingo_pack_node(self, node: BingoNode, *, wd_adapt: bool = False) -> int:
-        """Pack the normal node into a 64-bit integer (_descriptor_fields)."""
+        """Pack a supported task. Legacy watchdog classes occupy reserved bits."""
+        self._validate_hw_task(node)
         num_clusters = self.num_clusters_per_chiplet
         num_cores = self.num_cores_per_cluster
         cluster_id_width = _idx_width(num_clusters)
@@ -2018,7 +1000,7 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
                 mask |= 1 << core_id
             return mask
 
-        task_type_map = {"normal": 3 if self._node_no_replay(node) else 0, "dummy": 1, "gating": 2}
+        task_type_map = {"normal": 3 if self._node_no_replay(node) else 0, "dummy": 1}
         values = {
             "cond_exec_invert": int(node.cond_exec_invert),
             "cond_exec_group_id": node.cond_exec_group_id,
@@ -2047,8 +1029,6 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
 
         if current_shift > 64:
             raise ValueError(f"Packed task descriptor exceeds 64 bits: {current_shift} bits used.")
-        if wd_adapt:
-            packed_val |= self._wd_classes(node)[node] << current_shift
 
         return packed_val
     def bingo_unpack_node(self, packed_val: int) -> dict:
@@ -2321,42 +1301,26 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
 
 
 
+    @staticmethod
+    def _validate_hw_task(node):
+        if node.cond_exec_en or node.node_type == "gating":
+            raise ValueError(f"Task {node.node_name} requires unsupported conditional execution")
+
+    def _validate_hw_graph(self):
+        for node in self.node_list:
+            self._validate_hw_task(node)
+        if any(data.get("cond") or data.get("cond_dic") for _, _, data in self.edges(data=True)):
+            raise ValueError("Conditional edges are unsupported by the replay/remap manager")
+
     def bingo_emit_task_desc_list(self, target_chiplet_id: int = None) -> str:
         """Emit the task description list in the DFG."""
+        self._validate_hw_graph()
         task_description_list = ""
         
         # Use topological sort, but ensure Dummy Set nodes 
         # appear immediately after their source node.
         # 1. Get topological sort
-        topo_nodes = self._bingo_topological_order()
-        all_nodes = topo_nodes
-        # # 2. Apply grouping logic
-        # all_nodes = []
-        # visited = set()
-        
-        # for node in topo_nodes:
-        #     if node in visited:
-        #         continue
-                
-        #     all_nodes.append(node)
-        #     visited.add(node)
-            
-        #     # Find successors that are dummy set nodes
-        #     # These nodes must follow the current node immediately in the descriptor list
-        #     successors = list(self.successors(node))
-        #     dummy_set_succs = [
-        #         s for s in successors 
-        #         if s.node_type == "dummy" and s.dep_set_enable
-        #     ]
-            
-        #     # Sort by ID for determinism
-        #     dummy_set_succs.sort(key=lambda x: x.node_id)
-            
-        #     for dummy in dummy_set_succs:
-        #         if dummy not in visited:
-        #             all_nodes.append(dummy)
-        #             visited.add(dummy)
-        
+        all_nodes = list(nx.topological_sort(self))
         chiplets_to_process = [target_chiplet_id] if target_chiplet_id is not None else self.chiplet_ids
 
         for chiplet_id in chiplets_to_process:
@@ -2373,7 +1337,6 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
                  task_description_list += f"bingo_hw_scheduler_task_desc_list_chip_{chiplet_id:02x}[0] = 0;\n"
             else:
                 task_description_list += f"uint64_t* bingo_hw_scheduler_task_desc_list_chip_{chiplet_id:02x} = (uint64_t*)bingo_l3_alloc(0x{chiplet_id:02x}, bingo_hw_scheduler_num_task_desc_chip_{chiplet_id:02x} * sizeof(uint64_t));\n"
-                classes = self._wd_classes()
                 for idx, node in enumerate(local_nodes):
                     packed_val = self.bingo_pack_node(node)
                     fields = self.bingo_unpack_node(packed_val)
@@ -2385,7 +1348,7 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
                     comment += f"    //         DepCheck: En={fields['dep_check_en']}, Code=0b{fields['dep_check_code']:0{self.num_cores_per_cluster}b}\n"
                     comment += f"    //         DepSet:   En={fields['dep_set_en']}, All={fields['dep_set_all']}, Chiplet={fields['dep_set_chiplet_id']:02x}, Cluster={fields['dep_set_cluster_id']}, Code=0b{fields['dep_set_code']:0{self.num_cores_per_cluster}b}"
                     
-                    task_description_list += f"bingo_hw_scheduler_task_desc_list_chip_{chiplet_id:02x}[{idx}] = 0x{packed_val:016X}ULL | BINGO_WD_CLASS_BITS({classes[node]}); {comment}\n"
+                    task_description_list += f"bingo_hw_scheduler_task_desc_list_chip_{chiplet_id:02x}[{idx}] = 0x{packed_val:016X}ULL; {comment}\n"
             
         return task_description_list
     
@@ -2590,119 +1553,6 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
         for include in extra_include_header_list:
             f.write(f'#include "{include}"\n')
         f.write("\n")
-        if self._sdc_pairs:
-            f.write('#if !defined(BINGO_SDC) || !BINGO_TEST_CFG\n#error "DMR requires BINGO_SDC and BINGO_TEST_CFG"\n#endif\n')
-            f.write('#include "bingo_test_cfg.h"\n')
-        if any(fence_fb_types(self, chip) for chip in self.chiplet_ids):
-            f.write('#if defined(BINGO_FENCE_FB) && BINGO_TEST_CFG\n#include "bingo_test_cfg.h"\n#endif\n')
-        if 64 - self._wd_class_shift() >= 3:
-            f.write("#ifdef BINGO_WD_ADAPT\n")
-            f.write(f"#define BINGO_WD_CLASS_BITS(c) ((uint64_t)(c) << {self._wd_class_shift()})\n")
-            f.write("#else\n#define BINGO_WD_CLASS_BITS(c) 0ULL\n#endif\n\n")
-        else:
-            f.write("#ifdef BINGO_WD_ADAPT\n")
-            f.write(f'#error "A7 needs 3 reserved descriptor bits; this cfg has {64 - self._wd_class_shift()}"\n')
-            f.write("#endif\n")
-            f.write("#define BINGO_WD_CLASS_BITS(c) 0ULL\n\n")
-        if self.task_time:
-            self._emit_task_time_header(f)
-        diagnostics = []
-        self._wd_classes(diagnostics=diagnostics)
-        if diagnostics:
-            f.write("#ifdef BINGO_WD_ADAPT\n")
-            for message in diagnostics:
-                message = message.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
-                f.write(f'#warning "{message}"\n')
-            f.write("#endif\n\n")
-
-    def _emit_task_time_header(self, f):
-        """BINGO_TASK_TIME images: the platform checks and the estimate of every
-        device task (comments)."""
-        f.write("#ifdef BINGO_TASK_TIME\n")
-        f.write('#include "bingo_test_cfg.h"\n')
-        if self._task_time_platform is None:
-            f.write('#warning "BINGO_TASK_TIME: no task-time calibration of this platform: no estimates"\n')
-            f.write("#endif\n\n")
-            return
-        f.write(f"// Task-time estimates (bingo_cost.py, calibration {self._task_time_platform}), watchdog ticks\n")
-        f.write("#if defined(BINGO_SDC)\n")
-        f.write('#error "BINGO_TASK_TIME: the estimates are calibrated for the standard device runtime"\n')
-        f.write("#endif\n")
-        f.write(f"#if BINGO_PM_NORMAL_POWER_LEVEL != {bingo_cost.CAL_NORMAL_LEVEL}\n")
-        f.write(f'#error "BINGO_TASK_TIME: calibrated at normal power level {bingo_cost.CAL_NORMAL_LEVEL}"\n')
-        f.write("#endif\n")
-        f.write(f'_Static_assert(BINGO_WD_TICK_PS == {bingo_cost.CAL_TICK_PS}, '
-                f'"BINGO_TASK_TIME: calibrated for a {bingo_cost.CAL_TICK_PS} ps watchdog tick");\n')
-        f.write("// Without idle PM the cores stay at the boot divider and the ticks are not scaled\n")
-        f.write("#if BINGO_PM_IDLE_ENABLE\n#define BINGO_TASK_TIME_SCALE(t) (t)\n#else\n"
-                f"#define BINGO_TASK_TIME_SCALE(t) ({bingo_cost.PM_OFF_FACTOR}u * (t))\n#endif\n")
-        f.write("#if BINGO_TEST_CFG\n")
-        f.write("// Test images: task_time [3:0] divides every table estimate by 2^n (negative tests),\n"
-                "// [4] writes none. Branch-free: the host takes the same time whatever the word.\n")
-        f.write("static inline uint32_t bingo_task_time_entry(uint32_t entry) {\n"
-                "    uint32_t word = bingo_test_cfg.task_time;\n"
-                "    uint32_t shift = word & 15u, e = (entry >> 4) & 15u;\n"
-                "    uint32_t keep = -(uint32_t)(((word >> 4) & 1u) == 0u);\n"
-                "    uint32_t under = -(uint32_t)(shift > e);\n"
-                "    __asm__ volatile(\"\" : \"+r\"(keep), \"+r\"(under));\n"
-                "    e = (e - shift) & ~under;\n"
-                "    return ((entry & 0x30fu) | (e << 4)) & keep;\n"
-                "}\n#else\n#define bingo_task_time_entry(entry) (entry)\n#endif\n")
-        f.write("//   node  chip/cluster/core  kernel  size  cold  E_tot  E_int  source\n")
-        for node, est in sorted(self._task_time_estimates().items(), key=lambda kv: kv[0].node_id):
-            f.write(f"//   {node.node_id:4d}  {node.assigned_chiplet_id:02x}/{node.assigned_cluster_id}/"
-                    f"{node.assigned_core_id}  {node.kernel_name.removeprefix('__snax_bingo_kernel_')}  "
-                    f"{est['key'] or '-'}  {int(est['cold'])}  {est['e_tot'] if est['e_tot'] is not None else '-'}  "
-                    f"{est['e_int'] if est['e_int'] is not None else '-'}  {est['source']}\n")
-        f.write("#endif\n\n")
-
-    def _emit_task_time_launch(self, f, chiplet_id):
-        """BINGO_TASK_TIME images: per core type H = 2E and C = 4E with E the longest
-        estimated interval of its tasks. A test configuration's own per-type words
-        win (0 = take these): negative tests, or 0xFFFFFFFF for the parameters. The
-        choice is branch-free, so the host takes the same time whichever words win
-        (a healthy run is then the same to the picosecond with and without them)."""
-        if self._task_time_platform is None:
-            return
-        bounds = self._task_time_type_bounds(self._task_time_estimates())
-        f.write("#ifdef BINGO_TASK_TIME\n")
-        f.write("        // Task-time estimates: per core type H = 2E, C = 4E (E: the longest estimated interval)\n")
-        for type_id, (value, reason) in sorted(bounds.items()):
-            if value is None:
-                f.write(f"        // core type {type_id}: no bound ({reason})\n")
-                continue
-            slot = next(s for s, t_id in sorted(self._wd_type_ids.items()) if t_id == type_id)
-            type_expr = f"BINGO_CORE_TYPE_ID({slot[0]}, {slot[1]})"
-            f.write(f'        _Static_assert({type_expr} == {type_id}, "Task-time core type mismatch");\n')
-            h, c = f"BINGO_TASK_TIME_SCALE({2 * value}u)", f"BINGO_TASK_TIME_SCALE({4 * value}u)"
-            f.write("#if BINGO_TEST_CFG\n")
-            f.write("        {\n")
-            f.write(f"            uint32_t keep = -(uint32_t)((bingo_test_cfg.wd_type_h[{type_id}] | "
-                    f"bingo_test_cfg.wd_type_c[{type_id}]) != 0);\n")
-            # opaque to the optimizer, which would otherwise turn the masks into branches
-            f.write('            __asm__ volatile("" : "+r"(keep));\n')
-            f.write(f"            bingo_test_cfg.wd_type_h[{type_id}] = (bingo_test_cfg.wd_type_h[{type_id}] & keep) | "
-                    f"({h} & ~keep);\n")
-            f.write(f"            bingo_test_cfg.wd_type_c[{type_id}] = (bingo_test_cfg.wd_type_c[{type_id}] & keep) | "
-                    f"({c} & ~keep);\n")
-            f.write("        }\n")
-            f.write("#else\n")
-            f.write(f"        bingo_wd_type_set({type_id}, {h}, {c});\n")
-            f.write("#endif\n")
-        self._wd_classes()
-        if self._task_time_table:
-            f.write("        // Task-time estimates per (core type, class): [7:0] E_tot (16 + m) << e ticks,\n"
-                    "        // [9:8] S (E_int = E_tot >> S); without idle PM twice the time\n")
-            f.write("#if BINGO_PM_IDLE_ENABLE\n")
-            for (type_id, k), (e_tot, shift) in sorted(self._task_time_table.items()):
-                f.write(f"        bingo_wd_est_set({type_id}, {k}, bingo_task_time_entry("
-                        f"0x{bingo_cost.entry(e_tot, shift):03x}u));  // E_tot {e_tot}\n")
-            f.write("#else\n")
-            for (type_id, k), (e_tot, shift) in sorted(self._task_time_table.items()):
-                f.write(f"        bingo_wd_est_set({type_id}, {k}, bingo_task_time_entry("
-                        f"0x{bingo_cost.entry(bingo_cost.PM_OFF_FACTOR * e_tot, shift):03x}u));\n")
-            f.write("#endif\n")
-        f.write("#endif\n\n")
 
     def _emit_debug_kernel_list(self, f):
         """Emit commented-out kernel name list for debugging."""
@@ -2759,8 +1609,7 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
 
         local_nodes = [node for node in sorted_nodes if node.assigned_chiplet_id == chiplet_id]
 
-        # Pass 0: Pre-allocate ALL scratchpads so gating node scratchpad C vars
-        # are available when expert nodes reference them via SW guard.
+        # Allocate all per-task scratchpads before emitting the argument tables.
         f.write("        // 3a. Pre-allocate scratchpads for all tasks\n")
         for node in local_nodes:
             kernel_name = node.kernel_name
@@ -2776,17 +1625,6 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
                 f.write(f"        bingo_kernel_scratchpad_t* {sp_var} = (bingo_kernel_scratchpad_t*)bingo_l3_alloc(0x{chiplet_id:02x}, BINGO_KERNEL_SCRATCHPAD_SIZE);\n")
             node._scratchpad_c_var = sp_var
         f.write("\n")
-
-        # Now wire SW guard fields — gating node scratchpad C vars are all known
-        for node in local_nodes:
-            if node.kernel_args and node._gating_node is not None:
-                gating_sp_var = node._gating_node._scratchpad_c_var
-                if gating_sp_var:
-                    is_dev = node.kernel_name and node.kernel_name.startswith("__snax")
-                    cast = "(uint32_t)" if is_dev else "(uint64_t)"
-                    node.kernel_args._gating_sp_c_expr = f"{cast}(uintptr_t){gating_sp_var}"
-                if node._cond_node_index is not None:
-                    node.kernel_args._cond_node_index = node._cond_node_index
 
         dev_task_idx = 0
         host_task_idx = 0
@@ -2819,10 +1657,6 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
                     field_assignments = node.kernel_args.get_c_field_assignments_with_scratchpad(handle_name_map)
                     for field, value in field_assignments.items():
                             f.write(f"        {args_var}->{field} = {value};\n")
-                    # Wire pred_scratchpad_addr for auto-inserted gating nodes
-                    if hasattr(node, '_pred_source_node') and node._pred_source_node:
-                        pred_sp = node._pred_source_node._scratchpad_c_var
-                        f.write(f"        {args_var}->pred_scratchpad_addr = (uint32_t)(uintptr_t){pred_sp};\n")
                     f.write(f"        device_arg_list_chip_{chiplet_id:02x}[{dev_task_idx}] = (uint32_t)(uintptr_t){args_var};\n")
                 else:
                     if "exit" in kernel_name:
@@ -2847,10 +1681,6 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
                     field_assignments = node.kernel_args.get_c_field_assignments_with_scratchpad(handle_name_map)
                     for field, value in field_assignments.items():
                             f.write(f"        {args_var}->{field} = {value};\n")
-                    # Wire pred_scratchpad_addr for auto-inserted gating nodes
-                    if hasattr(node, '_pred_source_node') and node._pred_source_node:
-                        pred_sp = node._pred_source_node._scratchpad_c_var
-                        f.write(f"        {args_var}->pred_scratchpad_addr = (uint64_t)(uintptr_t){pred_sp};\n")
                     f.write(f"        host_arg_list_chip_{chiplet_id:02x}[{host_task_idx}] = (uint64_t)(uintptr_t){args_var};\n")
                 else:
                     if "exit" in kernel_name:
@@ -2864,62 +1694,12 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
                 f.write(f"        host_kernel_list_chip_{chiplet_id:02x}[{host_task_idx}] = (uint64_t)(uintptr_t)&{kernel_name};\n")
                 host_task_idx += 1
 
-            # Emit CERF group ID init for auto-inserted gating nodes
-            if node in getattr(self, '_gating_cerf_mappings', {}):
-                mapping = self._gating_cerf_mappings[node]
-                if hasattr(node, 'kernel_args') and node.kernel_args and hasattr(node.kernel_args, 'cerf_group_ids_addr') and node.kernel_args.cerf_group_ids_addr is not None:
-                    cerf_gids_handle = node.kernel_args.cerf_group_ids_addr
-                    cerf_gids_var = handle_name_map.get(cerf_gids_handle)
-                    if cerf_gids_var:
-                        f.write(f"        // Auto-generated CERF group ID mapping\n")
-                        f.write(f"        uint8_t* __cerf_gids_{node.node_id} = (uint8_t*)(uintptr_t){cerf_gids_var};\n")
-                        for expert_idx, cerf_gid in mapping.items():
-                            f.write(f"        __cerf_gids_{node.node_id}[{expert_idx}] = {cerf_gid};\n")
-    
+
     def _emit_scheduler_launch(self, f, chiplet_id):
         """Emit the scheduler initialization and launch calls."""
         f.write("\n")
         f.write('        OFFLOAD_BINGO_HW_DEBUG_PRINT_SAFE("Chip(%x, %x): [Host] Init HW Bingo Scheduler\\r\\n",\n')
         f.write('               get_current_chip_loc_x(), get_current_chip_loc_y());\n\n')
-        self._emit_dmr_init(f, chiplet_id)
-
-        if chiplet_id in self._host_fallback_masks:
-            mask, value = self._host_fallback_masks[chiplet_id]
-            f.write(f"        bingo_cerf_update(0x{mask:08x}u, 0x{value:08x}u);\n")
-
-        entries = [(type_id, row) for (chip, type_id), row in sorted(self._cerf_fallback_table.items())
-                   if chip == chiplet_id]
-        if entries:
-            f.write("#ifdef BINGO_CERF_FB_CLUSTER\n")
-            f.write('#error "Do not combine compiler CERF fallback with BINGO_CERF_FB_CLUSTER"\n')
-            f.write("#endif\n")
-            masks = []
-            for type_id, (cluster, core, clear, set_group) in entries:
-                type_expr = f"BINGO_CORE_TYPE_ID({cluster}, {core})"
-                f.write(f'        _Static_assert({type_expr} == {type_id}, "CERF fallback core type mismatch");\n')
-                f.write(f"        bingo_cerf_fb_set({type_expr}, {clear}, {set_group});\n")
-                masks.append(f"(1u << {type_expr})")
-            f.write(f"        bingo_cerf_fb_enable({' | '.join(masks)});\n\n")
-
-        fence_types = fence_fb_types(self, chiplet_id)
-        if fence_types:
-            # Only for images built with BINGO_FENCE_FB; a test image may narrow the choice
-            masks = []
-            f.write("#ifdef BINGO_FENCE_FB\n")
-            f.write("        // Fence fallback: a fenced core of these types leaves its tasks to their cheaper host backups\n")
-            for type_id in fence_types:
-                cluster, core = self._cerf_fallback_table[(chiplet_id, type_id)][:2]
-                type_expr = f"BINGO_CORE_TYPE_ID({cluster}, {core})"
-                f.write(f'        _Static_assert({type_expr} == {type_id}, "Fence fallback core type mismatch");\n')
-                masks.append(f"(1u << {type_expr})")
-            f.write("#if BINGO_TEST_CFG\n")
-            f.write(f"        bingo_fence_fb_set(({' | '.join(masks)}) & bingo_test_cfg.fence_fb);\n")
-            f.write("#else\n")
-            f.write(f"        bingo_fence_fb_set({' | '.join(masks)});\n")
-            f.write("#endif\n#endif\n\n")
-
-        if self.task_time:
-            self._emit_task_time_launch(f, chiplet_id)
 
         if self._gemm_recovery:
             self._gemm_recovery.emit_configuration(f, self.num_cores_per_cluster)
@@ -2936,45 +1716,11 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
         f.write(f"                                          global_task_id_to_host_task_id_chip_{chiplet_id:02x});\n")
         f.write(f"        if (err) return err;\n")
 
-    def _validate_cerf_cross_group_edges(self):
-        """Detect unconditional edges from CERF-gated nodes to nodes outside
-        their CERF group.  Such edges produce bridge tasks that deadlock when
-        the source's CERF group is skipped (the source never signals)."""
-        node_to_group = getattr(self, '_node_to_cerf_group', {})
-        if not node_to_group:
-            return
-        for u, v, data in self.edges(data=True):
-            if data.get('cond', False):
-                continue
-            if u not in node_to_group:
-                continue
-            if getattr(v, 'node_type', 'normal') in ('entry', 'exit', 'gating'):
-                continue
-            # Exit/entry nodes added by the compiler have SW guard support
-            if v.kernel_name and ('exit' in v.kernel_name or 'entry' in v.kernel_name):
-                continue
-            src_grp = node_to_group[u]
-            dst_grp = node_to_group.get(v)
-            if dst_grp != src_grp:
-                # Explicit fallback branches propagate skipped dependencies,
-                # including their ordered backup and unguarded join.
-                if u in self._cerf_fallback_nodes and (
-                        v in self._cerf_fallback_nodes or not v.cond_exec_en):
-                    continue
-                dst_info = (f"CERF group {dst_grp}" if dst_grp is not None
-                            else "not CERF-gated")
-                raise ValueError(
-                    f"Unconditional edge '{u.node_name}' (CERF group "
-                    f"{src_grp}) -> '{v.node_name}' ({dst_info}) crosses a "
-                    f"CERF boundary. When group {src_grp} is skipped, "
-                    f"'{u.node_name}' will not signal completion, "
-                    f"deadlocking '{v.node_name}'. To verify results of "
-                    f"CERF-gated computations, use post_execute_code in "
-                    f"bingo_compile_dfg() instead.")
-
     def bingo_emit_offload_c_code(self, extra_include_header_list: list[str], output_path: str, app_name: str, post_execute_code: list[str] | None = None) -> None:
         """Emit the offload_hw_bingo.h file with kernel_execution logic."""
         
+        self._validate_hw_graph()
+
         # 1. Collect Handles
         if self._gemm_recovery:
             self._gemm_recovery.assign_ids(max(node.node_id for node in self.node_list) + 1)
@@ -3020,7 +1766,6 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
                 self._emit_scheduler_launch(f, chiplet_id)
 
                 # F. Emit Post-Execute Code (runs after scheduler completes)
-                self._emit_dmr_report(f)
                 if post_execute_code:
                     f.write("\n        // Post-execution check\n")
                     for line in post_execute_code:
@@ -3033,8 +1778,8 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
     def bingo_compile_dfg(self, app_name: str, output_dir: str, output_file_name: str, extra_include_header_list: list[str] | None, post_execute_code: list[str] | None = None) -> None:
         """Compile the DFG by assigning dep info and emitting C code."""
         # 1. Transformations
-        self._expand_dmr()
-        self._expand_host_fallbacks()
+        self._validate_hw_graph()
+        self._check_core_assignments()
         if self._gemm_recovery:
             self._gemm_recovery.prepare(self)
         # Add Entry Node
@@ -3044,18 +1789,6 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
         self.bingo_visualize_dfg(
             os.path.join(output_dir, "dfg_with_entry_exit_nodes")
         )
-        # Compile conditional regions (CERF group assignment)
-        # Must be called before dummy node transforms.
-        # No-op for non-conditional DFGs (returns empty dict).
-        if self._cerf_fallbacks or self._cerf_group_fallbacks or self._host_fallbacks or self._sdc_pairs:
-            manual_groups = [n.cond_exec_group_id for n in self.node_list if n.cond_exec_en]
-            if manual_groups:
-                self._next_cerf_group = max(self._next_cerf_group, max(manual_groups) + 1)
-        self.bingo_compile_conditional_regions()
-        self._compile_host_fallbacks()
-        self._compile_cerf_fallbacks()
-        self._compile_dmr()
-        self._validate_cerf_cross_group_edges()
         # Identity-aware deps: per-edge tags are allocated LAST (after dep-info
         # assignment). The allocator's min-chain-cover reuses a tag across edges
         # that can never be live together (happens-before / same-core order), so
@@ -3087,8 +1820,3 @@ class BingoDFG(DmrSupport, DiGraphWrapper[BingoNode]):
             extra_include_header_list=extra_include_header_list,
             post_execute_code=post_execute_code,
         )
-        self._write_dmr_report(output_dir)
-        if self._auto_host_fallback_types:
-            with open(os.path.join(output_dir, "host_fallback_report.json"), "w") as stream:
-                json.dump(self._auto_host_fallback_report, stream, indent=2)
-                stream.write("\n")

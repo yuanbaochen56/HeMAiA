@@ -69,7 +69,8 @@ class GemmRecoveryPair:
                 if h not in scratch:
                     scratch[h] = BingoMemAlloc(f"recovery_{parent.node_id}_{h.name}", h.size,
                                                "L1", chip, self.spare_cluster)
-
+                                               
+            # what we need to create a task node: name, slot, kernel, source address, target address,data size
             def child(phase, slot, kernel, arguments):
                 self.children.append(BingoNode(assigned_chiplet_id=chip, assigned_cluster_id=self.spare_cluster,
                                                assigned_core_id=slot, node_name=f"{parent.node_name}_{phase}",

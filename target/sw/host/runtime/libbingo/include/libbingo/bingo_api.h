@@ -259,14 +259,14 @@ typedef struct hw_manager_task {
     uint8_t  dep_set_cluster_id;   // Cluster ID to set dependency
     // DARTS Tier 1: Conditional Execution
     bool     cond_exec_en;         // Conditional execution enabled
-    uint8_t  cond_exec_group_id;   // CERF group (0-15)
+    uint8_t  cond_exec_group_id;   // CERF group (0-31)
     bool     cond_exec_invert;     // Skip when group ACTIVE (if true)
 } bingo_hw_manager_task_desc_t;
 
 static inline uint64_t encode_bingo_hw_manager_task_desc(bingo_hw_manager_task_desc_t desc) {
     uint64_t encoded = 0;
 
-    // DARTS Tier 1: Conditional Execution fields (bits 0-5)
+    // DARTS Tier 1: Conditional Execution fields (bits 0-6)
     encoded |= ENCODE_BITFIELD(desc.cond_exec_invert, COND_EXEC_INVERT_WIDTH, COND_EXEC_INVERT_SHIFT);
     encoded |= ENCODE_BITFIELD(desc.cond_exec_group_id, COND_EXEC_GROUP_ID_WIDTH, COND_EXEC_GROUP_ID_SHIFT);
     encoded |= ENCODE_BITFIELD(desc.cond_exec_en, COND_EXEC_EN_WIDTH, COND_EXEC_EN_SHIFT);
@@ -481,7 +481,7 @@ void bingo_close_all_clusters(bingo_task_t **task_list, uint32_t num_tasks);
 /////////////////////////
 // BINGO HW Scheduler //
 /////////////////////////
-// Legacy Bingo PM configuration values retained for source compatibility.
+// Clock divider levels for active and idle cluster domains.
 // Exposed so DVFS can seed its ack with the correct boot (= normal) level instead of a
 // stale 0 (which would otherwise cause a spurious initial RAISE doorbell).
 #define BINGO_PM_IDLE_POWER_LEVEL   25
@@ -490,14 +490,11 @@ void bingo_close_all_clusters(bingo_task_t **task_list, uint32_t num_tasks);
 // the tied-off slots of the other clusters): any value of 32 or more does
 // (bingo_hw_manager_pkg::PmMaxDomains)
 #define BINGO_PM_NO_DOMAIN          99
-// Recovery boost: level of a domain whose core runs a dead core's tasks (a
-// smaller clock divider than the normal level); 0 = off
+// Compatibility setting for older images that requested a recovery boost.
 #ifndef BINGO_PM_BOOST_POWER_LEVEL
 #define BINGO_PM_BOOST_POWER_LEVEL  0
 #endif
-// Which cores get the boost level: [0] 0 = the substitutes of fenced cores,
-// 1 = busy survivors of a core type that lost a core; [11:8] boosted domains
-// per lost core (0 = no limit); [23:16] minimum load of a boosted core
+// The upstream idle PM only uses the normal and idle levels.
 #ifndef BINGO_BOOST_POLICY
 #define BINGO_BOOST_POLICY          0
 #endif
@@ -537,10 +534,6 @@ void bingo_pm_set_access_level(uint32_t level);
 #ifndef BINGO_PARK_REQ
 #define BINGO_PARK_REQ              0
 #endif
-// CERF degradation, programmed at init when BINGO_CERF_FB_CLUSTER is defined:
-// once a slot of the core type of (BINGO_CERF_FB_CLUSTER, BINGO_CERF_FB_CORE)
-// is stuck or rejected, the manager clears CERF group BINGO_CERF_FB_CLEAR and
-// sets BINGO_CERF_FB_SET. Undefined (default) = table off.
 // Fault precursors, written at init (0 = off): a heartbeat or done of a busy
 // core arriving after BINGO_RISK_LATE quad cycles is late; BINGO_RISK_POLICY
 // [3:0] late beats make a slot at risk, [4] park it, [5] derate its domain,
@@ -654,6 +647,9 @@ uint32_t bingo_hw_scheduler(uint64_t *host_arg_list, uint64_t *host_kernel_list,
 /////////////////////////////
 // DARTS CERF Runtime API  //
 /////////////////////////////
+// Read the active group mask latched by the local hardware manager.
+uint32_t bingo_cerf_read_mask(void);
+
 // Write full CERF bitmask and trigger latch (bit[i] = group i active)
 void bingo_cerf_write_mask(uint32_t mask);
 
@@ -664,9 +660,7 @@ void bingo_cerf_update(uint32_t controlled_mask, uint32_t write_mask);
 // Clear all CERF groups (full reset between inference batches)
 void bingo_cerf_clear_all(void);
 
-// CERF degradation table, one entry per core type (BINGO_CORE_TYPE_ID in
-// occamy.h): when a slot of an enabled type is stuck or rejected, the manager
-// clears group clear_group and sets group set_group, once per enable.
+// Compatibility accessors for the retired fault-triggered CERF table.
 void bingo_cerf_fb_set(uint32_t core_type, uint32_t clear_group, uint32_t set_group);
 // Enable bit t for core type t; clearing a bit clears its event and re-arms it
 void bingo_cerf_fb_enable(uint32_t type_mask);

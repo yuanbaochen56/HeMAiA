@@ -95,6 +95,13 @@ SCENARIOS: Dict[str, dict] = {
         workload="dummy_2cluster", fault_stall_cycles=None,
         expect_eoc=True, sim_timeout_s=3600,
     ),
+    "cerf_moe2": dict(
+        desc="healthy top-1 MoE2 with software CERF gating and an expert output check",
+        cfg=HEMAIA_CI_CFG, timeout_cycles=TIGHT_TIMEOUT_CYCLES,
+        workload="moe2_nofb_2cluster", fault_stall_cycles=None,
+        extra_flags="-DBINGO_MOE_EXPECT_EXPERT=0", dispatch_log=True, cerf_expert=0,
+        expect_eoc=True, sim_timeout_s=900,
+    ),
     "s2": dict(
         desc="healthy 1-cluster GEMM, tight watchdog timeout: VersaCore heartbeat path",
         cfg=ONE_CLUSTER_CFG, cluster_swap=VERSACORE_CLUSTER_SWAP,

@@ -116,6 +116,7 @@ Run it
     python3 3_start_bingo_watchdog_sim.py --scenario s1 s3 s4 s5  # hemaia_ci build
     python3 3_start_bingo_watchdog_sim.py --scenario s2         # 1-cluster build
     python3 3_start_bingo_watchdog_sim.py --scenario s6 s7 s8 s9  # 1-cluster, 2 plain cores
+    python3 3_start_bingo_watchdog_sim.py --scenario cerf_moe2    # software-gated top-1 MoE
     python3 3_start_bingo_watchdog_sim.py --scenario s10 s11 s13  # same, level 3 (remote link)
     python3 3_start_bingo_watchdog_sim.py --scenario s12          # hemaia_ci, level 2 (cross-cluster)
     python3 3_start_bingo_watchdog_sim.py --scenario gemm_nodes_healthy gemm_nodes_copy gemm_nodes_forward gemm_nodes_second gemm_nodes_after_compute
@@ -151,7 +152,7 @@ from hemaia_sim_runner import (  # noqa: E402
 from bingo_bender_pin import check_bingo_bender_pin  # noqa: E402
 from bingo_evlog import check_evlog, check_evlog_pair  # noqa: E402
 from bingo_p8 import recovery_hold_config, check_recovery_hold, check_access_level  # noqa: E402
-from bingo_c2 import healthy_problems  # noqa: E402
+from bingo_c2 import graph_tasks, healthy_problems  # noqa: E402
 from bingo_p9 import healthy_problems as p9_healthy_problems  # noqa: E402
 from bingo_b2_check import evaluate_b2  # noqa: E402
 from bingo_pm_count import pm_count_problems  # noqa: E402
@@ -802,6 +803,27 @@ def evaluate_risk_controls(sc: dict, log_text: str, uart_text: str) -> List[str]
     elif not sc.get("park") and "[BINGO_PARK]" in log_text:
         problems.append("unexpected parking event")
     return problems
+
+
+def check_moe2_dispatch(log_text: str, graph_csv: Path, selected_expert: int) -> List[str]:
+    """Match the software gate and the selected expert's DMA/GEMM dispatches to the graph."""
+    graph = graph_tasks(graph_csv)
+    kernels = {"__snax_bingo_kernel_idma_1d_copy", "__snax_bingo_kernel_gemm_full"}
+    branches = {tid: task for tid, task in graph.items() if task["kernel"] in kernels}
+    gates = {tid: task for tid, task in graph.items() if task["type"] == "gating"}
+    selected = {tid: task for tid, task in branches.items() if task["cluster"] == selected_expert}
+    if len(branches) != 8 or len(selected) != 4 or len(gates) != 1:
+        return ["MoE2 graph must contain one gate and two four-task expert branches"]
+    expected = [(task["chip"], tid, task["core"], task["cluster"]) for tid, task in
+                {**gates, **selected}.items()]
+    observed = []
+    for match in DISPATCH_RE.finditer(log_text):
+        _, chip, tid, core, cluster = map(int, match.groups())
+        if tid in gates or tid in branches:
+            observed.append((chip, tid, core, cluster))
+    if sorted(observed) != sorted(expected):
+        return [f"MoE2 gate/expert dispatches {observed}, expected {sorted(expected)}"]
+    return []
 
 
 def evaluate_cerf_fallback(sc: dict, log_text: str, uart_text: str) -> List[str]:
@@ -2254,6 +2276,8 @@ def judge_scene(name: str, sc: dict, test_cfg: Optional[dict], runner: HeMAiASim
     """evaluate() plus the checks that need more than the two logs: paired
     reference runs, the runner's own findings and the T1 configuration."""
     problems = evaluate(name, sc, log_text, uart_text)
+    if "cerf_expert" in sc:
+        problems += check_moe2_dispatch(log_text, sc["dispatch_graph_csv"], sc["cerf_expert"])
     if sc.get("four_cluster"):
         from bingo_four_cluster import fault_slot_problems
         problems += fault_slot_problems(sc, sc.get("dispatch_graph_csv"))

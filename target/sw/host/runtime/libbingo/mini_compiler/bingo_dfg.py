@@ -205,6 +205,8 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
         self.id = -1
         self.core_type_ids = dict(core_type_ids or {})
         self.platform_cfg = platform_cfg or os.environ.get("BINGO_PLATFORM_CFG")
+        self._next_cerf_group = 0
+        self._gating_cerf_mappings = {}
         self._gemm_recovery = None
         self.allow_unsafe_replay = allow_unsafe_replay
         self._unsafe_replay_warned: set[BingoNode] = set()
@@ -260,22 +262,28 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
         # Add the node to the graph and the lookup dictionaries
         self.add_node(node_obj)
     def bingo_add_edge(self, from_node_obj: BingoNode, to_node_obj: BingoNode, cond: bool = False, cond_dic: dict = None) -> None:
-        """Add an unconditional dependency to the hardware graph."""
-        if cond or cond_dic is not None:
-            raise ValueError("Conditional edges are unsupported by the replay/remap manager")
-        self.add_edge(from_node_obj, to_node_obj)
+        """Add an edge to the DFG.
+
+        Args:
+            cond: If True, marks this as a conditional execution edge.
+            cond_dic: Dict with gating policy. Implies cond=True. Keys:
+                mode: 'top_k' | 'threshold' | 'static' | 'custom'
+                k: int (for top_k), threshold: float (for threshold), etc.
+        """
+        if cond_dic is not None:
+            cond = True
+        self.add_edge(from_node_obj, to_node_obj, cond=cond, cond_dic=cond_dic or {})
 
     # Older workload descriptions can diagnose the removed hardware at registration.
-    def _requires_conditional_execution(self, *args, **kwargs):
-        raise ValueError("This workload requires conditional execution, which the replay/remap manager does not support")
+    def _unsupported_fault_fallback(self, *args, **kwargs):
+        raise ValueError("Automatic fault fallback is unsupported by the hardware manager")
 
-    bingo_define_conditional_region = _requires_conditional_execution
-    bingo_add_cerf_fallback = _requires_conditional_execution
-    bingo_add_cerf_group_fallback = _requires_conditional_execution
-    bingo_add_host_fallback = _requires_conditional_execution
-    bingo_auto_host_fallback = _requires_conditional_execution
-    bingo_add_dmr = _requires_conditional_execution
-    bingo_auto_dmr = _requires_conditional_execution
+    bingo_add_cerf_fallback = _unsupported_fault_fallback
+    bingo_add_cerf_group_fallback = _unsupported_fault_fallback
+    bingo_add_host_fallback = _unsupported_fault_fallback
+    bingo_auto_host_fallback = _unsupported_fault_fallback
+    bingo_add_dmr = _unsupported_fault_fallback
+    bingo_auto_dmr = _unsupported_fault_fallback
 
     def bingo_insert_node_between(self, from_node_obj: BingoNode, to_node_obj: BingoNode, new_node_obj: BingoNode) -> None:
         """Insert a new node between two existing nodes in the DFG."""
@@ -662,7 +670,7 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
         """Assign the dep check info for executing nodes."""
         # Iterate over all nodes in the graph
         for cur_node in self.node_list:
-            if cur_node.node_type == "normal":
+            if cur_node.node_type in ("normal", "gating"):
                 # Find predecessors
                 # And not dummy check
                 preds = [
@@ -689,7 +697,7 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
         """Assign the dep set info for executing nodes."""
         # Iterate over all nodes in the graph
         for cur_node in self.node_list:
-           if cur_node.node_type == "normal":
+           if cur_node.node_type in ("normal", "gating"):
                 # Find succs
                 # And not dummy set
                 succs = [
@@ -931,6 +939,386 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
                 f"explicit (chiplet, cluster, core) in BingoNode()."
             )
 
+    def _alloc_cerf_group(self, hint: str = "") -> int:
+        """Allocate the next CERF group ID. Raises on overflow (>31)."""
+        gid = self._next_cerf_group
+        self._next_cerf_group += 1
+        if gid >= 32:
+            raise ValueError(
+                f"CERF group overflow: need group {gid} but max is 31 "
+                f"(WF4 violated). {hint}")
+        return gid
+
+    def bingo_compile_conditional_regions(self) -> dict:
+        """Compile conditional edges into CERF group assignments.
+
+        Also validates that all nodes have valid core assignments
+        (catches missing ``bingo_auto_assign()`` calls).
+
+        Scans every edge for the ``cond`` attribute set by
+        ``bingo_add_edge(..., cond=True)``.  For each gating node (a node
+        with at least one outgoing conditional edge):
+
+        1. Collect the set of conditional targets.
+        2. Build an undirected subgraph of *unconditional* edges among those
+           targets and find connected components — targets connected by
+           unconditional edges share one CERF group.
+        3. Assign one CERF group per component and annotate the target nodes.
+        4. Promote the gating node to ``node_type="gating"`` and record its
+           ``cerf_write_groups``.
+
+        Must be called **before** the dummy-node transforms.
+
+        Returns:
+            dict mapping each conditionally-gated BingoNode to its CERF
+            group id.  Also stored in ``self._node_to_cerf_group``.
+        """
+        self._check_core_assignments()
+
+        # -- Step 1: identify gating nodes and their conditional targets ------
+        gating_to_targets: dict[BingoNode, set[BingoNode]] = {}
+        for u, v, data in self.edges(data=True):
+            if data.get("cond", False):
+                gating_to_targets.setdefault(u, set()).add(v)
+
+        if not gating_to_targets:
+            self._node_to_cerf_group = {}
+            return {}
+
+        # -- Sanity: a CERF-gated node must not be the source of new cond edges --
+        # If node X is a conditional target (will be CERF-gated) and also has
+        # outgoing conditional edges, the compiler would insert a gating node on
+        # X's (CERF-skippable) cluster. When that cluster is inactive the gating
+        # node cannot run, deadlocking all downstream targets.
+        all_cond_targets: set[BingoNode] = set()
+        for targets in gating_to_targets.values():
+            all_cond_targets.update(targets)
+        for source_node in gating_to_targets:
+            if source_node in all_cond_targets:
+                parent = next(
+                    (g.node_name for g, ts in gating_to_targets.items()
+                     if source_node in ts), "?")
+                raise ValueError(
+                    f"Node '{source_node.node_name}' has outgoing conditional "
+                    f"edges but is itself a conditional target (gated by "
+                    f"'{parent}'). The auto-inserted gating node would be "
+                    f"placed on a CERF-skippable cluster, causing a deadlock "
+                    f"when that cluster is inactive. To verify results of "
+                    f"CERF-gated computations, use post_execute_code in "
+                    f"bingo_compile_dfg() instead.")
+
+        # -- Auto-insert gating nodes for sources with cond_dic ------
+        inserted_gating_nodes = {}  # source_node → (gating_node, cond_dic)
+        for source_node in list(gating_to_targets.keys()):
+            # Collect cond_dic from edges (all edges from same source share config)
+            cond_dic = {}
+            for _, v, data in self.out_edges(source_node, data=True):
+                if data.get('cond', False) and data.get('cond_dic'):
+                    cond_dic = data['cond_dic']
+                    break
+
+            # Skip if no cond_dic — use legacy promote-in-place
+            if not cond_dic:
+                continue
+
+            # Create gating node on same core as source
+            gating_node = BingoNode(
+                source_node.assigned_chiplet_id,
+                source_node.assigned_cluster_id,
+                source_node.assigned_core_id,
+                node_name=f"__gating_{source_node.node_name}",
+            )
+
+            # Splice: source → gating_node → [conditional targets]
+            cond_succs = [v for v in self.successors(source_node)
+                          if self[source_node][v].get('cond', False)]
+            self.bingo_insert_node_after(source_node, gating_node,
+                                         successors_to_move=cond_succs)
+
+            inserted_gating_nodes[source_node] = (gating_node, cond_dic)
+            # Transfer target ownership from source to gating_node
+            gating_to_targets[gating_node] = gating_to_targets.pop(source_node)
+
+        # -- WF1: Acyclicity (only checked when conditional edges exist) ------
+        if not nx.is_directed_acyclic_graph(self):
+            raise ValueError(
+                "Conditional DFG is not a DAG — it contains a cycle. "
+                "Well-formedness condition WF1 violated."
+            )
+
+        # -- WF2: validate single-gating-source per target --------------------
+        target_to_gating: dict[BingoNode, BingoNode] = {}
+        for gating_node, targets in gating_to_targets.items():
+            for t in targets:
+                if t in target_to_gating:
+                    raise ValueError(
+                        f"Node '{t.node_name}' is conditionally gated by both "
+                        f"'{target_to_gating[t].node_name}' and "
+                        f"'{gating_node.node_name}'.  Hardware supports only "
+                        f"one CERF group per task (WF2 violated)."
+                    )
+                target_to_gating[t] = gating_node
+
+        # -- WF5: gating precedence (each gating node is ancestor of targets) -
+        for gating_node, targets in gating_to_targets.items():
+            for t in targets:
+                if not nx.has_path(self, gating_node, t):
+                    raise ValueError(
+                        f"Gating node '{gating_node.node_name}' is not an "
+                        f"ancestor of conditional target '{t.node_name}'. "
+                        f"Well-formedness condition WF5 violated."
+                    )
+
+        # -- Step 3: per gating node — connected-component grouping -----------
+        #
+        # CERF group reuse: if all gating nodes are totally ordered
+        # (each is an ancestor of the next), their conditional targets
+        # execute at different times and can safely share group IDs.
+        # The clear-before-set protocol in the gating task ensures that
+        # stale group values from a previous layer are overwritten.
+        node_to_group: dict[BingoNode, int] = {}
+
+        gating_ordered = [
+            n for n in nx.topological_sort(self) if n in gating_to_targets
+        ]
+        reuse_groups = len(gating_ordered) > 1 and all(
+            nx.has_path(self, gating_ordered[i], gating_ordered[i + 1])
+            for i in range(len(gating_ordered) - 1)
+        )
+        pool_start = self._next_cerf_group
+
+        for gating_node in gating_ordered:
+            targets = gating_to_targets[gating_node]
+            gating_node.node_type = "gating"
+
+            # Reset group counter to pool start for reuse
+            if reuse_groups:
+                self._next_cerf_group = pool_start
+
+            # Build undirected graph of unconditional edges among targets
+            unc = nx.Graph()
+            unc.add_nodes_from(targets)
+            for t in targets:
+                for _, v, d in self.out_edges(t, data=True):
+                    if v in targets and not d.get("cond", False):
+                        unc.add_edge(t, v)
+                for u, _, d in self.in_edges(t, data=True):
+                    if u in targets and not d.get("cond", False):
+                        unc.add_edge(u, t)
+
+            # Sort components deterministically by lowest node_id so that
+            # expert_i always gets the same CERF group across reused layers.
+            components = sorted(
+                nx.connected_components(unc),
+                key=lambda c: min(n.node_id for n in c),
+            )
+
+            # Assign CERF groups. If more components than 32, share groups
+            # (multiple experts per CERF group — HW skip at group level,
+            # SW guard at expert level within active groups).
+            num_components = len(components)
+            max_cerf = 32 - self._next_cerf_group
+            if max_cerf <= 0:
+                max_cerf = 32  # will overflow, _alloc_cerf_group raises
+
+            # Assign cond_node_index to each target for SW guard
+            expert_idx_counter = 0
+
+            group_ids = []
+            if num_components <= max_cerf:
+                # Normal: 1 CERF group per component (no group sharing)
+                for component in components:
+                    hint = ("Sequential gating reuse is active — "
+                            "too many experts per layer."
+                            if reuse_groups else
+                            "Consider reducing experts or making "
+                            "gating nodes sequential for reuse.")
+                    gid = self._alloc_cerf_group(hint)
+                    for node in component:
+                        node.cond_exec_en = True
+                        node.cond_exec_group_id = gid
+                        node.cond_exec_invert = False
+                        node._cond_node_index = expert_idx_counter
+                        node_to_group[node] = gid
+                    expert_idx_counter += 1
+                    group_ids.append(gid)
+            else:
+                # CERF group sharing: multiple components per group.
+                # Distributes components round-robin across available groups.
+                n_groups = min(max_cerf, 32)
+                allocated_gids = [self._alloc_cerf_group(
+                    f"Sharing mode: {num_components} components across {n_groups} groups"
+                ) for _ in range(n_groups)]
+                for comp_idx, component in enumerate(components):
+                    gid = allocated_gids[comp_idx % n_groups]
+                    for node in component:
+                        node.cond_exec_en = True
+                        node.cond_exec_group_id = gid
+                        node.cond_exec_invert = False
+                        node._cond_node_index = expert_idx_counter
+                        node_to_group[node] = gid
+                    expert_idx_counter += 1
+                    if gid not in group_ids:
+                        group_ids.append(gid)
+                print(f"CERF group sharing: {num_components} components "
+                      f"mapped to {n_groups} groups "
+                      f"({num_components/n_groups:.1f} components/group)")
+
+            gating_node.cerf_write_groups = sorted(set(
+                gating_node.cerf_write_groups + group_ids
+            ))
+            # Set gating node reference on all guarded expert nodes (for SW guard wiring)
+            for target in targets:
+                target._gating_node = gating_node
+
+        self._node_to_cerf_group = node_to_group
+
+        # -- Auto-populate gating kernel args for inserted gating nodes ------
+        # All modes use the unified __host_bingo_kernel_cerf_gating kernel.
+        for source_node, (gating_node, cond_dic) in inserted_gating_nodes.items():
+            cerf_controlled_mask = sum(1 << g for g in gating_node.cerf_write_groups)
+            num_groups = len(gating_node.cerf_write_groups)
+            mode_str = cond_dic.get('mode', 'static')
+
+            gating_node.kernel_name = "__host_bingo_kernel_cerf_gating"
+
+            if mode_str == 'top_k':
+                # Count total conditional targets for per-expert activation array
+                num_experts = len(gating_to_targets[gating_node])
+                cerf_gids_alloc = BingoMemAlloc(
+                    f"__cerf_gids_{source_node.node_name}",
+                    num_experts, "L3",
+                    chip_id=source_node.assigned_chiplet_id, cluster_id=0)
+                # Per-expert activation array (uint8_t[num_experts]):
+                # Gating kernel writes 1 for selected experts, 0 for others.
+                # Expert kernels read their slot via SW guard.
+                expert_activation_alloc = BingoMemAlloc(
+                    f"__cond_act_{source_node.node_name}",
+                    num_experts, "L3",
+                    chip_id=source_node.assigned_chiplet_id, cluster_id=0)
+                gating_node.kernel_args = HostBingoKernelCerfGatingArgs(
+                    mode=BINGO_GATING_MODE_TOP_K,
+                    cerf_controlled_mask=cerf_controlled_mask,
+                    top_k_or_threshold=cond_dic['k'],
+                    cerf_group_ids_addr=cerf_gids_alloc,
+                    cond_activation_addr=expert_activation_alloc,
+                )
+                gating_node._pred_source_node = source_node
+
+            elif mode_str == 'threshold':
+                gating_node.kernel_args = HostBingoKernelCerfGatingArgs(
+                    mode=BINGO_GATING_MODE_THRESHOLD,
+                    cerf_controlled_mask=cerf_controlled_mask,
+                    top_k_or_threshold=cond_dic['threshold'],
+                )
+                gating_node._pred_source_node = source_node
+
+            elif mode_str == 'static':
+                write_mask = cond_dic.get('write_mask', cerf_controlled_mask)
+                gating_node.kernel_args = HostBingoKernelCerfGatingArgs(
+                    mode=BINGO_GATING_MODE_STATIC,
+                    cerf_controlled_mask=cerf_controlled_mask,
+                    top_k_or_threshold=write_mask,
+                )
+
+            elif mode_str == 'custom':
+                gating_node.kernel_name = cond_dic['kernel_name']
+                args_cls = cond_dic.get('kernel_args_cls')
+                args_kwargs = cond_dic.get('kernel_args_kwargs', {})
+                if args_cls:
+                    gating_node.kernel_args = args_cls(
+                        cerf_controlled_mask=cerf_controlled_mask, **args_kwargs)
+
+            else:
+                raise ValueError(f"Unknown gating mode: '{mode_str}'")
+
+            # Store expert→CERF group mapping for cerf_group_ids initialization
+            self._gating_cerf_mappings[gating_node] = {
+                i: gid for i, gid in enumerate(sorted(gating_node.cerf_write_groups))
+            }
+
+        return node_to_group
+
+    def bingo_define_conditional_region(
+        self,
+        gating_node: BingoNode,
+        guarded_nodes: list,
+        group_per_node: bool = False,
+        invert: bool = False,
+    ) -> list[int]:
+        """Define a conditional execution region controlled by a gating task.
+
+        The gating_node is marked as type 'gating' (task_type=2 in RTL).
+        When it completes on a core, the hardware writes the assigned CERF
+        groups, causing guarded_nodes to either execute or be skipped.
+
+        Args:
+            gating_node:    The node whose completion activates the CERF groups.
+            guarded_nodes:  Nodes whose execution depends on the CERF state.
+            group_per_node: If True, each guarded node gets its own CERF group
+                            (MoE: each expert independently gated).
+                            If False, all guarded nodes share one CERF group
+                            (early exit: entire stage gated together).
+            invert:         If True, guarded nodes execute when group is INACTIVE.
+
+        Returns:
+            List of assigned CERF group IDs. Length equals len(guarded_nodes)
+            when group_per_node=True, or [single_id] when False.
+        """
+        gating_node.node_type = "gating"
+
+        if group_per_node:
+            group_ids = []
+            for node in guarded_nodes:
+                gid = self._alloc_cerf_group()
+                node.cond_exec_en = True
+                node.cond_exec_group_id = gid
+                node.cond_exec_invert = invert
+                group_ids.append(gid)
+        else:
+            gid = self._alloc_cerf_group()
+            for node in guarded_nodes:
+                node.cond_exec_en = True
+                node.cond_exec_group_id = gid
+                node.cond_exec_invert = invert
+            group_ids = [gid]
+
+        gating_node.cerf_write_groups = sorted(set(
+            gating_node.cerf_write_groups + group_ids
+        ))
+        return group_ids
+
+    def _validate_cerf_cross_group_edges(self):
+        """Detect unconditional edges from CERF-gated nodes to nodes outside
+        their CERF group.  Such edges produce bridge tasks that deadlock when
+        the source's CERF group is skipped (the source never signals)."""
+        node_to_group = getattr(self, '_node_to_cerf_group', {})
+        if not node_to_group:
+            return
+        for u, v, data in self.edges(data=True):
+            if data.get('cond', False):
+                continue
+            if u not in node_to_group:
+                continue
+            if getattr(v, 'node_type', 'normal') in ('entry', 'exit', 'gating'):
+                continue
+            # Exit/entry nodes added by the compiler have SW guard support
+            if v.kernel_name and ('exit' in v.kernel_name or 'entry' in v.kernel_name):
+                continue
+            src_grp = node_to_group[u]
+            dst_grp = node_to_group.get(v)
+            if dst_grp != src_grp:
+                dst_info = (f"CERF group {dst_grp}" if dst_grp is not None
+                            else "not CERF-gated")
+                raise ValueError(
+                    f"Unconditional edge '{u.node_name}' (CERF group "
+                    f"{src_grp}) -> '{v.node_name}' ({dst_info}) crosses a "
+                    f"CERF boundary. When group {src_grp} is skipped, "
+                    f"'{u.node_name}' will not signal completion, "
+                    f"deadlocking '{v.node_name}'. To verify results of "
+                    f"CERF-gated computations, use post_execute_code in "
+                    f"bingo_compile_dfg() instead.")
+
     def _descriptor_fields(self) -> tuple:
         """The fields of a task descriptor from bit 0 up, as (name, width): the layout
         of bingo_hw_manager_task_desc_full_t (bingo_hw_manager_top). The A7 class bits
@@ -944,7 +1332,7 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
             ("cond_exec_invert", 1),
             ("cond_exec_group_id", 5),
             ("cond_exec_en", 1),
-            # 00 normal, 01 dummy, 10 reserved, 11 normal with the replay forbidden
+            # 00 normal, 01 dummy, 10 gating, 11 no-replay
             ("task_type", 2),
             ("task_id", DESC_TASK_ID_WIDTH),
             ("assigned_chiplet_id", DESC_CHIP_ID_WIDTH),
@@ -968,7 +1356,6 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
 
     def bingo_pack_node(self, node: BingoNode, *, wd_adapt: bool = False) -> int:
         """Pack a supported task. Legacy watchdog classes occupy reserved bits."""
-        self._validate_hw_task(node)
         num_clusters = self.num_clusters_per_chiplet
         num_cores = self.num_cores_per_cluster
         cluster_id_width = _idx_width(num_clusters)
@@ -976,7 +1363,7 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
         # Every value must fit its field: a larger one spills into the next field
         # of the descriptor, and the hardware does not check them. A dummy either
         # checks or sets: the hardware drops one that does both after its check
-        # (its set is lost) and runs one that does neither on a core.
+        # (its set is lost). Compiler-generated dummies always represent a dependency.
         def check(what, value, limit):
             if not 0 <= value < limit:
                 raise ValueError(f"Node {node.node_id}: {what} {value} out of range 0 .. {limit - 1}")
@@ -1004,7 +1391,7 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
                 mask |= 1 << core_id
             return mask
 
-        task_type_map = {"normal": 3 if self._node_no_replay(node) else 0, "dummy": 1}
+        task_type_map = {"normal": 3 if self._node_no_replay(node) else 0, "dummy": 1, "gating": 2}
         values = {
             "cond_exec_invert": int(node.cond_exec_invert),
             "cond_exec_group_id": node.cond_exec_group_id,
@@ -1305,20 +1692,14 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
 
 
 
-    @staticmethod
-    def _validate_hw_task(node):
-        if node.cond_exec_en or node.node_type == "gating":
-            raise ValueError(f"Task {node.node_name} requires unsupported conditional execution")
-
-    def _validate_hw_graph(self):
-        for node in self.node_list:
-            self._validate_hw_task(node)
-        if any(data.get("cond") or data.get("cond_dic") for _, _, data in self.edges(data=True)):
-            raise ValueError("Conditional edges are unsupported by the replay/remap manager")
+    def _check_compiled_predicates(self) -> None:
+        for _, target, edge in self.edges(data=True):
+            if (edge.get("cond") or edge.get("cond_dic")) and not target.cond_exec_en:
+                raise ValueError("Conditional edges must be compiled before emitting descriptors")
 
     def bingo_emit_task_desc_list(self, target_chiplet_id: int = None) -> str:
         """Emit the task description list in the DFG."""
-        self._validate_hw_graph()
+        self._check_compiled_predicates()
         task_description_list = ""
         
         # Use topological sort, but ensure Dummy Set nodes 
@@ -1613,7 +1994,8 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
 
         local_nodes = [node for node in sorted_nodes if node.assigned_chiplet_id == chiplet_id]
 
-        # Allocate all per-task scratchpads before emitting the argument tables.
+        # Pass 0: Pre-allocate ALL scratchpads so gating node scratchpad C vars
+        # are available when expert nodes reference them via SW guard.
         f.write("        // 3a. Pre-allocate scratchpads for all tasks\n")
         for node in local_nodes:
             kernel_name = node.kernel_name
@@ -1629,6 +2011,17 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
                 f.write(f"        bingo_kernel_scratchpad_t* {sp_var} = (bingo_kernel_scratchpad_t*)bingo_l3_alloc(0x{chiplet_id:02x}, BINGO_KERNEL_SCRATCHPAD_SIZE);\n")
             node._scratchpad_c_var = sp_var
         f.write("\n")
+
+        # Now wire SW guard fields — gating node scratchpad C vars are all known
+        for node in local_nodes:
+            if node.kernel_args and node._gating_node is not None:
+                gating_sp_var = node._gating_node._scratchpad_c_var
+                if gating_sp_var:
+                    is_dev = node.kernel_name and node.kernel_name.startswith("__snax")
+                    cast = "(uint32_t)" if is_dev else "(uint64_t)"
+                    node.kernel_args._gating_sp_c_expr = f"{cast}(uintptr_t){gating_sp_var}"
+                if node._cond_node_index is not None:
+                    node.kernel_args._cond_node_index = node._cond_node_index
 
         dev_task_idx = 0
         host_task_idx = 0
@@ -1661,6 +2054,10 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
                     field_assignments = node.kernel_args.get_c_field_assignments_with_scratchpad(handle_name_map)
                     for field, value in field_assignments.items():
                             f.write(f"        {args_var}->{field} = {value};\n")
+                    # Wire pred_scratchpad_addr for auto-inserted gating nodes
+                    if hasattr(node, '_pred_source_node') and node._pred_source_node:
+                        pred_sp = node._pred_source_node._scratchpad_c_var
+                        f.write(f"        {args_var}->pred_scratchpad_addr = (uint32_t)(uintptr_t){pred_sp};\n")
                     f.write(f"        device_arg_list_chip_{chiplet_id:02x}[{dev_task_idx}] = (uint32_t)(uintptr_t){args_var};\n")
                 else:
                     if "exit" in kernel_name:
@@ -1685,6 +2082,10 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
                     field_assignments = node.kernel_args.get_c_field_assignments_with_scratchpad(handle_name_map)
                     for field, value in field_assignments.items():
                             f.write(f"        {args_var}->{field} = {value};\n")
+                    # Wire pred_scratchpad_addr for auto-inserted gating nodes
+                    if hasattr(node, '_pred_source_node') and node._pred_source_node:
+                        pred_sp = node._pred_source_node._scratchpad_c_var
+                        f.write(f"        {args_var}->pred_scratchpad_addr = (uint64_t)(uintptr_t){pred_sp};\n")
                     f.write(f"        host_arg_list_chip_{chiplet_id:02x}[{host_task_idx}] = (uint64_t)(uintptr_t){args_var};\n")
                 else:
                     if "exit" in kernel_name:
@@ -1697,6 +2098,18 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
 
                 f.write(f"        host_kernel_list_chip_{chiplet_id:02x}[{host_task_idx}] = (uint64_t)(uintptr_t)&{kernel_name};\n")
                 host_task_idx += 1
+
+            # Emit CERF group ID init for auto-inserted gating nodes
+            if node in getattr(self, '_gating_cerf_mappings', {}):
+                mapping = self._gating_cerf_mappings[node]
+                if hasattr(node, 'kernel_args') and node.kernel_args and hasattr(node.kernel_args, 'cerf_group_ids_addr') and node.kernel_args.cerf_group_ids_addr is not None:
+                    cerf_gids_handle = node.kernel_args.cerf_group_ids_addr
+                    cerf_gids_var = handle_name_map.get(cerf_gids_handle)
+                    if cerf_gids_var:
+                        f.write(f"        // Auto-generated CERF group ID mapping\n")
+                        f.write(f"        uint8_t* __cerf_gids_{node.node_id} = (uint8_t*)(uintptr_t){cerf_gids_var};\n")
+                        for expert_idx, cerf_gid in mapping.items():
+                            f.write(f"        __cerf_gids_{node.node_id}[{expert_idx}] = {cerf_gid};\n")
 
 
     def _watchdog_limits(self):
@@ -1776,8 +2189,7 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
 
     def bingo_emit_offload_c_code(self, extra_include_header_list: list[str], output_path: str, app_name: str, post_execute_code: list[str] | None = None) -> None:
         """Emit the offload_hw_bingo.h file with kernel_execution logic."""
-        
-        self._validate_hw_graph()
+        self._check_compiled_predicates()
 
         # 1. Collect Handles
         if self._gemm_recovery:
@@ -1837,7 +2249,6 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
     def bingo_compile_dfg(self, app_name: str, output_dir: str, output_file_name: str, extra_include_header_list: list[str] | None, post_execute_code: list[str] | None = None) -> None:
         """Compile the DFG by assigning dep info and emitting C code."""
         # 1. Transformations
-        self._validate_hw_graph()
         self._check_core_assignments()
         if self._gemm_recovery:
             self._gemm_recovery.prepare(self)
@@ -1848,6 +2259,8 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
         self.bingo_visualize_dfg(
             os.path.join(output_dir, "dfg_with_entry_exit_nodes")
         )
+        self.bingo_compile_conditional_regions()
+        self._validate_cerf_cross_group_edges()
         # Identity-aware deps: per-edge tags are allocated LAST (after dep-info
         # assignment). The allocator's min-chain-cover reuses a tag across edges
         # that can never be live together (happens-before / same-core order), so

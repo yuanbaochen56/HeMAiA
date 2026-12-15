@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Two experts, top-1, with a compiler-generated g0 -> g1 fallback.
+"""Top-1 MoE with two CERF-guarded experts and a host join.
 
-router -> gating -> expert 0 (cluster 0, g0) -> expert 1 (cluster 1, g1)
-                                                 -> host join -> exits
-
-The compiler orders the backup's loads after expert 0's final store and
-places the fault core's exit in g0, so the shared waiting queue can drain.
+The no-fallback workload uses the software gating mask for dispatch and
+checks the selected expert's output. Older configurations can also request
+a compiler-generated fallback.
 """
 
 import argparse
@@ -143,14 +141,9 @@ def main():
 
     post_check = [
         "{",
-        "    uint32_t __evt = bingo_cerf_fb_evt();",
-        "#ifdef BINGO_C6_SW_CERF",
-        "    // C6: the host may have degraded instead",
-        "    __evt |= bingo_c6_sw_cerf_evt();",
-        "#endif",
-        "    uint32_t __type = BINGO_CORE_TYPE_ID(0, 0);",
-        "    uint32_t __expert = (__evt & (1u << __type)) ? 1 : 0;",
-        "    uint32_t __err = 0;",
+        "    uint32_t __groups = bingo_cerf_read_mask() & 3u;",
+        "    uint32_t __expert = __groups >> 1;",
+        "    uint32_t __err = (__groups != (1u << __expert));",
         "#ifdef BINGO_MOE_EXPECT_EXPERT",
         "    if (__expert != BINGO_MOE_EXPECT_EXPERT) __err++;",
         "#endif",
@@ -175,7 +168,7 @@ def main():
         "}",
     ]
     dfg.bingo_compile_dfg(
-        app_name="MoE2 (top-1, ordered fallback)", output_dir=str(args.output_dir),
+        app_name="MoE2 (top-1)", output_dir=str(args.output_dir),
         output_file_name=args.output_offload_file_name,
         extra_include_header_list=[args.data_h.name] if args.data_h else None,
         post_execute_code=post_check)

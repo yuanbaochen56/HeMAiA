@@ -31,37 +31,54 @@ class CoreCodegenTests(unittest.TestCase):
         for node in (self.first, self.second):
             self.graph.bingo_add_node(node)
 
-    def test_conditional_requests_are_rejected(self):
-        for method, args, kwargs in (
-            (self.graph.bingo_add_edge, (self.first, self.second), {"cond": True}),
-            (self.graph.bingo_add_edge, (self.first, self.second), {"cond_dic": {"mode": "static"}}),
-            (self.graph.bingo_add_cerf_fallback, (self.first, self.second), {}),
-            (self.graph.bingo_add_host_fallback, (self.first,), {}),
-            (self.graph.bingo_add_dmr, (self.first,), {}),
+    def test_fault_fallback_registration_is_unsupported(self):
+        for method, args in (
+            (self.graph.bingo_add_cerf_fallback, (self.first, self.second)),
+            (self.graph.bingo_add_host_fallback, (self.first,)),
+            (self.graph.bingo_add_dmr, (self.first,)),
         ):
-            with self.subTest(method=method), self.assertRaisesRegex(ValueError, "[Cc]onditional"):
-                method(*args, **kwargs)
+            with self.subTest(method=method), self.assertRaisesRegex(ValueError, "fault fallback"):
+                method(*args)
 
-    def test_legacy_descriptors_fail_before_overwriting_the_output(self):
-        for conditional in (True, False):
-            self.first.cond_exec_en = conditional
-            self.first.node_type = "normal" if conditional else "gating"
-            with self.subTest(conditional=conditional), tempfile.TemporaryDirectory() as directory:
-                path = Path(directory) / "offload.h"
-                path.write_text("previous workload")
-                with self.assertRaisesRegex(ValueError, "conditional"):
-                    compile_graph(self.graph, directory)
-                self.assertEqual(path.read_text(), "previous workload")
-                with self.assertRaisesRegex(ValueError, "conditional"):
-                    self.graph.bingo_pack_node(self.first)
+    def test_conditional_edge_emits_gating_kernel_and_guarded_target(self):
+        # A host gating kernel writes the group before the dependent device runs.
+        self.first.assigned_core_id = 2
+        self.graph.bingo_add_edge(self.first, self.second, cond_dic={"mode": "static"})
+        with tempfile.TemporaryDirectory() as directory:
+            output = compile_graph(self.graph, directory)
+        gate, = [node for node in self.graph if node.node_type == "gating"]
+        encoded = self.graph.bingo_unpack_node(self.graph.bingo_pack_node(gate))
+        guarded = self.graph.bingo_unpack_node(self.graph.bingo_pack_node(self.second))
+        self.assertEqual(encoded["task_type"], 2)
+        self.assertEqual(gate.cerf_write_groups, [guarded["cond_exec_group_id"]])
+        self.assertEqual((guarded["cond_exec_en"], guarded["cond_exec_invert"]), (1, 0))
+        self.assertIn("__host_bingo_kernel_cerf_gating_args_t", output)
+        self.assertIn("->cerf_controlled_mask = 0x0001;", output)
 
-    def test_raw_graph_edges_are_checked_at_emission(self):
+    def test_inverted_predicate_preserves_no_replay(self):
+        self.first.cond_exec_en = True
+        self.first.cond_exec_invert = True
+        self.first.cond_exec_group_id = 31
+        self.first.non_idempotent = True
+        fields = self.graph.bingo_unpack_node(self.graph.bingo_pack_node(self.first))
+        self.assertEqual((fields["task_type"], fields["cond_exec_en"],
+                          fields["cond_exec_group_id"], fields["cond_exec_invert"]), (3, 1, 31, 1))
+
+    def test_conditional_edge_promotes_its_source(self):
+        self.graph.bingo_add_edge(self.first, self.second, cond=True)
+        groups = self.graph.bingo_compile_conditional_regions()
+        self.assertEqual(self.first.node_type, "gating")
+        self.assertEqual(self.first.cerf_write_groups, [groups[self.second]])
+        self.assertTrue(self.second.cond_exec_en)
+
+    def test_raw_conditional_edges_require_compilation_at_emission(self):
         self.graph.add_edge(self.first, self.second, cond=True)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "offload.h"
+            path.write_text("previous workload")
             with self.assertRaisesRegex(ValueError, "Conditional edges"):
-                self.graph.bingo_emit_offload_c_code([], path, "legacy")
-            self.assertFalse(path.exists())
+                self.graph.bingo_emit_offload_c_code([], path, "uncompiled")
+            self.assertEqual(path.read_text(), "previous workload")
             with self.assertRaisesRegex(ValueError, "Conditional edges"):
                 self.graph.bingo_emit_task_desc_list()
 

@@ -734,7 +734,23 @@ int64_t* bingo_hw_scheduler_get_host_kernel(int64_t* host_kernel_list_base, uint
 }
 
 void bingo_hw_scheduler_init_pm(void) {
-    // Kept for applications built against the original manager API.
+    const uint64_t clk_ctrl = chiplet_addr_transform(HEMAIA_CLK_RST_CONTROLLER_BASE_ADDR);
+    writew(BINGO_PM_IDLE_POWER_LEVEL, (uintptr_t)chiplet_addr_transform(quad_ctrl_idle_power_level_addr()));
+    writew(BINGO_PM_NORMAL_POWER_LEVEL, (uintptr_t)chiplet_addr_transform(quad_ctrl_norm_power_level_addr()));
+    writew((uint32_t)(clk_ctrl >> 32), (uintptr_t)chiplet_addr_transform(quad_ctrl_pm_base_hi_addr()));
+    writew((uint32_t)clk_ctrl, (uintptr_t)chiplet_addr_transform(quad_ctrl_pm_base_lo_addr()));
+
+    // Physical device cores share their cluster clock. The extra slot belongs
+    // to the host in cluster 0 and is tied off in the remaining clusters.
+    for (uint32_t cluster = 0; cluster < N_CLUSTERS_PER_CHIPLET; ++cluster) {
+        for (uint32_t core = 0; core <= N_CORES_PER_CLUSTER; ++core) {
+            uint32_t slot = cluster * (N_CORES_PER_CLUSTER + 1) + core;
+            uint32_t domain = core == N_CORES_PER_CLUSTER ? BINGO_PM_NO_DOMAIN : cluster + 1;
+            writew(domain, (uintptr_t)chiplet_addr_transform(quad_ctrl_core_power_domain_addr(slot)));
+        }
+    }
+    writew(BINGO_PM_IDLE_ENABLE, (uintptr_t)chiplet_addr_transform(quad_ctrl_enable_idle_pm_addr()));
+    asm volatile("fence" ::: "memory");
 }
 
 void bingo_pm_set_recovery_hold(uint32_t cycles) {
@@ -842,6 +858,7 @@ void bingo_hw_scheduler_init(uint64_t dev_arg_base_addr, uint64_t dev_kernel_bas
         writew(ptr_dev_kernel_base,              (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_kernel_ptr_addr(i)));
         writew(ptr_global_id_to_dev_id_base, (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_global_id_to_dev_id_addr(i)));
     }
+    bingo_hw_scheduler_init_pm();
     // Level 3: proxy timeout (0 = wait forever for a remote done)
     writew(BINGO_CFG(remote_proxy_timeout, BINGO_REMOTE_PROXY_TIMEOUT),
            (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_remote_proxy_timeout_addr()));
@@ -978,6 +995,10 @@ void bingo_pm_count_print(void) {
 // BINGO CERF Runtime API  //
 /////////////////////////////
 
+uint32_t bingo_cerf_read_mask(void) {
+    return readw((uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_cerf_status_addr()));
+}
+
 void bingo_cerf_write_mask(uint32_t mask) {
     uintptr_t state_addr = (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_cerf_state_addr());
     uintptr_t en_addr    = (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_cerf_write_en_addr());
@@ -987,14 +1008,8 @@ void bingo_cerf_write_mask(uint32_t mask) {
 }
 
 void bingo_cerf_update(uint32_t controlled_mask, uint32_t write_mask) {
-    uintptr_t status_addr = (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_cerf_status_addr());
-    uintptr_t state_addr  = (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_cerf_state_addr());
-    uintptr_t en_addr     = (uintptr_t)chiplet_addr_transform((uint64_t)quad_ctrl_cerf_write_en_addr());
-    uint32_t current = readw(status_addr);  // read actual HW state
-    uint32_t updated = (current & ~controlled_mask) | (write_mask & controlled_mask);
-    writew(updated, state_addr);
-    writew(1, en_addr);
-    asm volatile("fence" ::: "memory");
+    uint32_t current = bingo_cerf_read_mask();
+    bingo_cerf_write_mask((current & ~controlled_mask) | (write_mask & controlled_mask));
 }
 
 void bingo_cerf_clear_all(void) {

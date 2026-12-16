@@ -537,7 +537,14 @@ static inline uint32_t bingo_gemm_recovery_exec(
     }
 
     if (phase == BINGO_GEMM_REC_PHASE_COMPUTE) {
-        __snax_bingo_kernel_gemm_full_args_t local_args = *orig;
+        __snax_bingo_kernel_gemm_full_args_t local_args;
+        {
+            const uint32_t *src = (const uint32_t *)(const void *)orig;
+            volatile uint32_t *dst = (volatile uint32_t *)(void *)&local_args;
+            for (uint32_t i = 0; i < (uint32_t)(sizeof(local_args) / sizeof(uint32_t)); ++i) {
+                dst[i] = src[i];
+            }
+        }
         local_args.input_A_addr  = u->gemm_rec_act_buf[u->gemm_rec_a_idx];
         local_args.input_B_addr  = u->gemm_rec_b_buf;
         local_args.output_D_addr = u->gemm_rec_act_buf[u->gemm_rec_d_idx];

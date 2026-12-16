@@ -8,6 +8,20 @@ typedef struct {
   uint32_t dev_arg_list_ptr;
   uint32_t dev_kernel_list_ptr;
   uint32_t gid_to_dev_tid_list_ptr;
+#if BINGO_GEMM_NODE_RECOVERY
+  // Per-cluster fixed O(1) GEMM recovery scratch pool (loaded at init by DM core)
+  uint32_t gemm_rec_act_buf[2];
+  uint32_t gemm_rec_b_buf;
+  uint32_t gemm_rec_act_size;
+  uint32_t gemm_rec_b_size;
+  // Strictly serialized active-task & resident intermediate state
+  uint32_t gemm_rec_a_idx;
+  uint32_t gemm_rec_d_idx;
+  uint32_t gemm_rec_res_home_addr;
+  uint32_t gemm_rec_res_size;
+  uint32_t gemm_rec_res_idx;
+  uint32_t gemm_rec_res_dirty;
+#endif
 } bingo_hw_offload_unit_t;
 
 

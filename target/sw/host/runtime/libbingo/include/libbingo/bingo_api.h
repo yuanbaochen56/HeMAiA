@@ -628,8 +628,9 @@ void bingo_wd_budget_set(uint32_t ctrl);
 // substitute of a fenced or parked core, bit c for cluster c (e.g. a cluster
 // the program leaves empty). Write it before the first fence or park.
 void bingo_sub_spare_set(uint32_t cluster_mask);
-// Install both parent/child ranges and arm the sequencer before the scheduler starts.
+// Install GEMM recovery control flags and per-cluster scratch pool table before launch.
 #if BINGO_GEMM_NODE_RECOVERY
+#include "bingo_gemm_recovery_defs.h"
 void bingo_gemm_recovery_set(uint32_t slots, uint32_t first, uint32_t second);
 #endif
 // Substitute choice (BINGO_SUB_PART, all ones = one partition): four bits per

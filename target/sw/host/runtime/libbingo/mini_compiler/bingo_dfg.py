@@ -30,7 +30,7 @@ import bingo_cost
 from bingo_platform import parse_bingo_core_type_ids, parse_task_time_platform
 from bingo_utils import DiGraphWrapper
 from bingo_node import BingoNode
-from bingo_gemm_recovery import GemmRecoveryPair
+from bingo_gemm_recovery import GemmRecoveryPair, GemmRecoveryPlan
 from bingo_mem_handle import BingoMemAlloc, BingoMemAllocView, BingoMemSymbol, BingoMemFixedAddr
 from bingo_kernel_args import (
     BingoKernelArgs,
@@ -211,16 +211,34 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
         self.allow_unsafe_replay = allow_unsafe_replay
         self._unsafe_replay_warned: set[BingoNode] = set()
 
+    def register_gemm_recovery(self, nodes=None, *, tile_shapes=None, forward=False,
+                               spare_clusters=None, dma_core=1, gemm_core=0):
+        """Register arbitrary overwrite-only GEMMs for scalable hardware recovery (Scheme 1).
+
+        If nodes is None, all eligible unconditional overwrite-only GEMM nodes in the
+        graph are registered. Fixed O(1) L1 scratch pools (3 buffers per spare cluster)
+        are allocated without creating synthetic child GIDs.
+        """
+        if self._gemm_recovery is not None:
+            raise ValueError("Hardware GEMM recovery is already registered on this DFG")
+        self._gemm_recovery = GemmRecoveryPlan(
+            nodes=list(nodes) if nodes is not None else None,
+            tile_shapes=tile_shapes,
+            forward=forward,
+            spare_clusters=spare_clusters,
+            dma_core=dma_core,
+            gemm_core=gemm_core,
+        )
+
     def register_gemm_recovery_pair(self, first, second, *, spare_cluster, spare_core, dma_core, tile_shape, forward=False):
         """Register two stacked GEMMs. Forwarding declares their intermediate private to this offload."""
         if self._gemm_recovery is not None:
-            raise ValueError("Hardware has one GEMM recovery pair per chip")
+            raise ValueError("Hardware GEMM recovery is already registered on this DFG")
         self._gemm_recovery = GemmRecoveryPair(first, second, spare_cluster, spare_core, dma_core,
                                                tuple(tile_shape), forward)
 
     def _device_table_nodes(self):
-        children = self._gemm_recovery.children if self._gemm_recovery else []
-        return sorted([*self.node_list, *children], key=lambda node: node.node_id)
+        return sorted(self.node_list, key=lambda node: node.node_id)
 
     def _node_no_replay(self, node: BingoNode) -> bool:
         """Resolve opt-in/automatic protection without changing the node's override."""
@@ -1392,11 +1410,23 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
             return mask
 
         task_type_map = {"normal": 3 if self._node_no_replay(node) else 0, "dummy": 1, "gating": 2}
+        task_type = task_type_map.get(node.node_type, 0)
+        cond_group = node.cond_exec_group_id
+        if getattr(node, "gemm_recoverable", False):
+            if node.cond_exec_en or task_type != 0:
+                raise ValueError(
+                    f"Node {node.node_id}: gemm_recoverable requires an unconditional normal task"
+                )
+            cond_group = (
+                1
+                | (int(getattr(node, "gemm_fwd_out", False)) << 1)
+                | (int(getattr(node, "gemm_fwd_in", False)) << 2)
+            )
         values = {
             "cond_exec_invert": int(node.cond_exec_invert),
-            "cond_exec_group_id": node.cond_exec_group_id,
+            "cond_exec_group_id": cond_group,
             "cond_exec_en": int(node.cond_exec_en),
-            "task_type": task_type_map.get(node.node_type, 0),
+            "task_type": task_type,
             "task_id": node.node_id,
             "assigned_chiplet_id": node.assigned_chiplet_id,
             "assigned_cluster_id": node.assigned_cluster_id,
@@ -1433,6 +1463,10 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
                 fields['node_type'] = {0: "normal", 1: "dummy", 2: "gating", 3: "normal"}[fields['task_type']]
                 fields['non_idempotent'] = fields['task_type'] == 3
         fields['wd_class'] = ((packed_val >> current_shift) & 7) if 64 - current_shift >= 3 else 0
+        rec_active = (not fields['cond_exec_en']) and (fields['task_type'] == 0)
+        fields['gemm_recoverable'] = rec_active and bool(fields['cond_exec_group_id'] & 1)
+        fields['gemm_fwd_out'] = rec_active and bool(fields['cond_exec_group_id'] & 2)
+        fields['gemm_fwd_in'] = rec_active and bool(fields['cond_exec_group_id'] & 4)
 
         return fields
     def bingo_visualize_dfg(self, filename: str = "dfg_visualization", figsize: tuple = (20, 16)) -> None:
@@ -1803,7 +1837,9 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
                      # base only ever referenced through a view is still allocated.
                      elif isinstance(value, BingoMemAllocView):
                          unique_handles.add(value.base)
-        
+        if self._gemm_recovery:
+            unique_handles.update(self._gemm_recovery.extra_memory_handles())
+
         sorted_handles = sorted(list(unique_handles), key=lambda h: h.name)
         handle_name_map = {h: h.get_c_var_name() for h in sorted_handles}
         return sorted_handles, handle_name_map
@@ -2122,7 +2158,10 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
         types = parse_bingo_core_type_ids(self.platform_cfg)
         longest = {t: 0 for t in types.values() if t}
         own, levels = {}, {}
-        for node in self._device_table_nodes():
+        watchdog_nodes = list(self._device_table_nodes())
+        if self._gemm_recovery:
+            watchdog_nodes.extend(self._gemm_recovery.watchdog_virtual_nodes())
+        for node in watchdog_nodes:
             slot = node.assigned_cluster_id, node.assigned_core_id
             if node.node_type == "dummy" or not types.get(slot):
                 continue
@@ -2157,14 +2196,17 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
             limits[kind] = (2 * e, 4 * e)
         return limits
 
-    def _emit_scheduler_launch(self, f, chiplet_id, watchdog_limits):
+    def _emit_scheduler_launch(self, f, chiplet_id, watchdog_limits, handle_name_map):
         """Emit the scheduler initialization and launch calls."""
         f.write("\n")
         f.write('        OFFLOAD_BINGO_HW_DEBUG_PRINT_SAFE("Chip(%x, %x): [Host] Init HW Bingo Scheduler\\r\\n",\n')
         f.write('               get_current_chip_loc_x(), get_current_chip_loc_y());\n\n')
 
         if self._gemm_recovery:
-            self._gemm_recovery.emit_configuration(f, self.num_cores_per_cluster)
+            self._gemm_recovery.emit_configuration(
+                f, self.num_cores_per_cluster, self.num_clusters_per_chiplet,
+                chiplet_id, handle_name_map
+            )
         if watchdog_limits:
             f.write(f"#if !defined(BINGO_SDC) && BINGO_WD_TICK_PS == {bingo_cost.CAL_TICK_PS}\n")
             for kind, (h, c) in sorted(watchdog_limits.items()):
@@ -2234,7 +2276,7 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
                 self._emit_task_initialization(f, chiplet_id, sorted_nodes, handle_name_map)
 
                 # E. Emit Scheduler Launch
-                self._emit_scheduler_launch(f, chiplet_id, watchdog_limits)
+                self._emit_scheduler_launch(f, chiplet_id, watchdog_limits, handle_name_map)
 
                 # F. Emit Post-Execute Code (runs after scheduler completes)
                 if post_execute_code:

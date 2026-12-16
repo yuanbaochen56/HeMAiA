@@ -1057,6 +1057,8 @@ static void bingo_gemm_recovery_install(void) {
     asm volatile("fence iorw, iorw" ::: "memory");
     writew(slots, chiplet_addr_transform(quad_ctrl_bingo_gemm_slots_addr()));
     gemm_slots = 0;
+    gemm_first = 0;
+    gemm_second = 0;
 }
 #endif
 

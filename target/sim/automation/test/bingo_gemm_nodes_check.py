@@ -1,4 +1,5 @@
-"""Checks for the two-cluster stacked GEMM recovery scenes."""
+"""Checks for the two-cluster stacked GEMM recovery scenes (Scheme 1)."""
+from collections import Counter
 import re
 
 from bingo_log import CHECK_RE, DISPATCH_RE, DONE_RE, REPLAY_FIELDS_RE
@@ -19,16 +20,23 @@ def check_nodes(scene, log, uart):
             problems.append(f"logical {event} GIDs {seen}, expected {parents}")
     if "reject=1" in "\n".join(line for line in log.splitlines() if "BINGO_GEMM_ACK" in line):
         problems.append("GEMM child rejected")
-    if len({gid for _, _, gid, _ in children}) != len(children):
-        problems.append("reused child GID")
-    # A queue push alone does not prove the physical device took and finished the child.
-    dispatches = [(int(t), int(c), int(cl)) for _, _, t, c, cl in DISPATCH_RE.findall(log)]
-    dones = [(int(t), int(c), int(cl)) for _, _, t, c, cl in DONE_RE.findall(log)]
+    # Scheme 1 reuses each parent's GID across all its recovery phases (0 synthetic child GIDs).
     for parent, phase, gid, slot in children:
         core = 0 if phase == 2 else 1
-        key = (gid, core, 1)
-        if slot != 3 + core or dispatches.count(key) != 1 or dones.count(key) != 1:
-            problems.append(f"child GID {gid} of parent {parent} did not finish once on cluster 1 core {core}")
+        if gid != parent:
+            problems.append(f"child phase {phase} of parent {parent} used unexpected GID {gid}")
+        if slot != 3 + core:
+            problems.append(f"child phase {phase} of parent {parent} targeted slot {slot}, expected {3 + core}")
+    # Verify physical dispatch and completion counts on cluster 1 match emitted phases.
+    dispatches = Counter((int(t), int(c), int(cl)) for _, _, t, c, cl in DISPATCH_RE.findall(log))
+    dones = Counter((int(t), int(c), int(cl)) for _, _, t, c, cl in DONE_RE.findall(log))
+    expected_counts = Counter((parent, 0 if phase == 2 else 1, 1) for parent, phase, _, _ in children)
+    for key, count in expected_counts.items():
+        if dispatches[key] != count or dones[key] != count:
+            problems.append(
+                f"parent {key[0]} on cluster {key[2]} core {key[1]}: "
+                f"dispatches={dispatches[key]} dones={dones[key]}, expected {count}"
+            )
     # Only the injected parent's checkout entry should rotate in MOVE; the
     # second GEMM of a first-parent failure is submitted after its dependency.
     replayed = [int(gid) for _, gid, *_ in REPLAY_FIELDS_RE.findall(log) if int(gid) in (3, 4)]

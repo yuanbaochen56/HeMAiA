@@ -5,6 +5,7 @@
 // Fanchen Kong <fanchen.kong@kuleuven.be>
 
 #include "bingo_hw_heartbeat.h"
+#include "bingo_gemm_recovery_defs.h"
 #if BINGO_TEST_CFG
 #include "bingo_test_cfg.h"
 #endif
@@ -14,6 +15,12 @@
 #define BINGO_RET_FAIL 2
 
 #include "bingo_sdc_inject.h"
+
+#if BINGO_GEMM_NODE_RECOVERY
+#include <stddef.h>
+#include "../../../host/runtime/libbingo/include/libbingo/device_kernel_args.h"
+#include "gemm_shapes.h"
+#endif
 
 //================================================================================
 // Debug
@@ -368,6 +375,35 @@ inline void bingo_hw_offload_init() {
         get_bingo_hw_offload_unit()->dev_arg_list_ptr = readw(quad_ctrl_arg_ptr_addr(snrt_cluster_idx()));
         get_bingo_hw_offload_unit()->dev_kernel_list_ptr = readw(quad_ctrl_kernel_ptr_addr(snrt_cluster_idx()));
         get_bingo_hw_offload_unit()->gid_to_dev_tid_list_ptr = readw(quad_ctrl_global_id_to_dev_id_addr(snrt_cluster_idx()));
+#if BINGO_GEMM_NODE_RECOVERY
+        {
+            bingo_hw_offload_unit_t *u = get_bingo_hw_offload_unit();
+            uint32_t pool_ptr = readw(quad_ctrl_bingo_gemm_first_addr());
+            uint32_t pool_cnt = readw(quad_ctrl_bingo_gemm_second_addr());
+            uint32_t cl = snrt_cluster_idx();
+            if (pool_ptr != 0 && cl < pool_cnt) {
+                const volatile bingo_gemm_rec_pool_t *p =
+                    &((const volatile bingo_gemm_rec_pool_t *)(uintptr_t)pool_ptr)[cl];
+                u->gemm_rec_act_buf[0] = p->act_buf[0];
+                u->gemm_rec_act_buf[1] = p->act_buf[1];
+                u->gemm_rec_b_buf      = p->b_buf;
+                u->gemm_rec_act_size   = p->act_size;
+                u->gemm_rec_b_size     = p->b_size;
+            } else {
+                u->gemm_rec_act_buf[0] = 0;
+                u->gemm_rec_act_buf[1] = 0;
+                u->gemm_rec_b_buf      = 0;
+                u->gemm_rec_act_size   = 0;
+                u->gemm_rec_b_size     = 0;
+            }
+            u->gemm_rec_a_idx         = 0;
+            u->gemm_rec_d_idx         = 1;
+            u->gemm_rec_res_home_addr = 0;
+            u->gemm_rec_res_size      = 0;
+            u->gemm_rec_res_idx       = 0;
+            u->gemm_rec_res_dirty     = 0;
+        }
+#endif
         BINGO_PRINTF(1, "[Cluster %d Core %d]: HW offload unit initialized with arg ptr=0x%x, kernel ptr=0x%x, gid to dev tid ptr=0x%x\r\n",
                snrt_cluster_idx(), snrt_cluster_core_idx(),
                get_bingo_hw_offload_unit()->dev_arg_list_ptr,
@@ -394,6 +430,142 @@ inline uint32_t bingo_hw_offload_get_arg_ptr(uint32_t dev_task_id){
     return readw((uintptr_t)(get_bingo_hw_offload_unit()->dev_arg_list_ptr + dev_task_id * sizeof(uint32_t))); 
 }
 
+#if BINGO_GEMM_NODE_RECOVERY
+static inline void bingo_gemm_rec_dma_wait_all(void) {
+#if defined(BINGO_TASK_TIME) || defined(BINGO_DMA_BEAT)
+    register uint32_t busy asm("t0");
+    do {
+        bingo_hw_manager_heartbeat(1);
+        // dmstati t0, 2 (status.busy)
+        asm volatile(
+            ".word (0b0000100 << 25) | \
+                   (  0b00010 << 20) | \
+                   (    0b000 << 12) | \
+                   (      (5) <<  7) | \
+                   (0b0101011 <<  0)   \n"
+            : "=r"(busy));
+    } while (busy);
+#else
+    snrt_dma_wait_all();
+#endif
+}
+
+static inline uint32_t bingo_gemm_rec_operand_bytes(
+    const __snax_bingo_kernel_gemm_full_args_t *a,
+    uint32_t *a_bytes, uint32_t *b_bytes, uint32_t *d_bytes)
+{
+    if (!a || a->M == 0 || a->K == 0 || a->N == 0 ||
+        a->array_shape_idx >= BINGO_NUM_ARRAY_SHAPES) {
+        return 0;
+    }
+    const bingo_gemm_shape_params_t *sh = &bingo_gemm_shape_params[a->array_shape_idx];
+    uint32_t a_elems = a->M * a->K * sh->meshRow * sh->tileSize;
+    uint32_t b_elems = a->K * a->N * sh->tileSize * sh->meshCol;
+    uint32_t d_elems = a->M * a->N * sh->meshRow * sh->meshCol;
+    uint32_t d_elem_bytes = a->quantization_enable ? 1u :
+                            (a->int32tofp16_enable ? 2u : 4u);
+    *a_bytes = a->int4_a_enable ? (a_elems >> 1) : a_elems;
+    *b_bytes = a->int4_b_enable ? (b_elems >> 1) : b_elems;
+    *d_bytes = d_elems * d_elem_bytes;
+    return 1;
+}
+
+static inline uint32_t bingo_gemm_recovery_exec(
+    uint32_t phase, uint32_t skip_a, uint32_t fwd_out,
+    uint32_t kernel_ptr, uint32_t arg_ptr)
+{
+    bingo_hw_offload_unit_t *u = get_bingo_hw_offload_unit();
+    const __snax_bingo_kernel_gemm_full_args_t *orig =
+        (const __snax_bingo_kernel_gemm_full_args_t *)(uintptr_t)arg_ptr;
+    uint32_t a_bytes = 0, b_bytes = 0, d_bytes = 0;
+
+    if (u->gemm_rec_act_buf[0] == 0 || u->gemm_rec_act_buf[1] == 0 || u->gemm_rec_b_buf == 0 ||
+        !bingo_gemm_rec_operand_bytes(orig, &a_bytes, &b_bytes, &d_bytes)) {
+        printf_safe("[Cluster %d Core %d]: Error! GEMM recovery pool/args invalid\r\n",
+                    snrt_cluster_idx(), snrt_cluster_core_idx());
+        return BINGO_RET_FAIL;
+    }
+
+    if (phase == BINGO_GEMM_REC_PHASE_COPY_A) {
+        if (!snrt_is_dm_core()) return BINGO_RET_FAIL;
+        if (a_bytes > u->gemm_rec_act_size || b_bytes > u->gemm_rec_b_size ||
+            d_bytes > u->gemm_rec_act_size) {
+            printf_safe("[Cluster %d Core %d]: Error! GEMM recovery scratch overflow (A=%u B=%u D=%u)\r\n",
+                        snrt_cluster_idx(), snrt_cluster_core_idx(), a_bytes, b_bytes, d_bytes);
+            return BINGO_RET_FAIL;
+        }
+        // Lazy writeback if a prior private intermediate from another chain/cluster
+        // was left dirty in this cluster's scratch pool before eviction.
+        if (u->gemm_rec_res_dirty && u->gemm_rec_res_home_addr != 0) {
+            snrt_dma_start_1d_wideptr(
+                chiplet_addr_transform((uint64_t)u->gemm_rec_res_home_addr),
+                chiplet_addr_transform((uint64_t)u->gemm_rec_act_buf[u->gemm_rec_res_idx]),
+                u->gemm_rec_res_size);
+            bingo_gemm_rec_dma_wait_all();
+            u->gemm_rec_res_dirty = 0;
+        }
+        u->gemm_rec_a_idx = 0;
+        u->gemm_rec_d_idx = 1;
+        snrt_dma_start_1d_wideptr(
+            chiplet_addr_transform((uint64_t)u->gemm_rec_act_buf[0]),
+            chiplet_addr_transform((uint64_t)orig->input_A_addr),
+            a_bytes);
+        bingo_gemm_rec_dma_wait_all();
+        return BINGO_RET_SUCC;
+    }
+
+    if (phase == BINGO_GEMM_REC_PHASE_COPY_B) {
+        if (!snrt_is_dm_core()) return BINGO_RET_FAIL;
+        if (skip_a) {
+            if (u->gemm_rec_res_home_addr != orig->input_A_addr ||
+                u->gemm_rec_res_size < a_bytes ||
+                b_bytes > u->gemm_rec_b_size || d_bytes > u->gemm_rec_act_size) {
+                printf_safe("[Cluster %d Core %d]: Error! GEMM recovery resident mismatch (have=0x%x want=0x%x)\r\n",
+                            snrt_cluster_idx(), snrt_cluster_core_idx(),
+                            u->gemm_rec_res_home_addr, orig->input_A_addr);
+                return BINGO_RET_FAIL;
+            }
+            u->gemm_rec_a_idx = u->gemm_rec_res_idx;
+            u->gemm_rec_d_idx = 1u - u->gemm_rec_res_idx;
+        }
+        snrt_dma_start_1d_wideptr(
+            chiplet_addr_transform((uint64_t)u->gemm_rec_b_buf),
+            chiplet_addr_transform((uint64_t)orig->input_B_addr),
+            b_bytes);
+        bingo_gemm_rec_dma_wait_all();
+        return BINGO_RET_SUCC;
+    }
+
+    if (phase == BINGO_GEMM_REC_PHASE_COMPUTE) {
+        __snax_bingo_kernel_gemm_full_args_t local_args = *orig;
+        local_args.input_A_addr  = u->gemm_rec_act_buf[u->gemm_rec_a_idx];
+        local_args.input_B_addr  = u->gemm_rec_b_buf;
+        local_args.output_D_addr = u->gemm_rec_act_buf[u->gemm_rec_d_idx];
+        uint32_t ret = ((uint32_t (*)(uint32_t))kernel_ptr)((uint32_t)(uintptr_t)&local_args);
+        if (ret == BINGO_RET_SUCC) {
+            u->gemm_rec_res_home_addr = orig->output_D_addr;
+            u->gemm_rec_res_size      = d_bytes;
+            u->gemm_rec_res_idx       = u->gemm_rec_d_idx;
+            u->gemm_rec_res_dirty     = fwd_out ? 1u : 0u;
+        }
+        return ret;
+    }
+
+    if (phase == BINGO_GEMM_REC_PHASE_COPY_D) {
+        if (!snrt_is_dm_core()) return BINGO_RET_FAIL;
+        snrt_dma_start_1d_wideptr(
+            chiplet_addr_transform((uint64_t)orig->output_D_addr),
+            chiplet_addr_transform((uint64_t)u->gemm_rec_act_buf[u->gemm_rec_d_idx]),
+            d_bytes);
+        bingo_gemm_rec_dma_wait_all();
+        u->gemm_rec_res_dirty = 0;
+        return BINGO_RET_SUCC;
+    }
+
+    return BINGO_RET_FAIL;
+}
+#endif
+
 #if BINGO_TEST_CFG
 inline int32_t bingo_hw_offload_manager(uint32_t fault_gid, uint32_t fault_stall_cycles,
         uint32_t fault_cluster, uint32_t fault_core, uint32_t fault_pre_stall_cycles,
@@ -414,6 +586,7 @@ inline int32_t bingo_hw_offload_manager(){
     // Step 1: Get the arg_list and fn_list ptrs from the quad ctrl CFG
     uint32_t cur_arg_ptr;
     uint32_t cur_kernel_ptr;
+    uint32_t raw_ready_word;
     uint32_t cur_global_task_id;
     int32_t cur_dev_task_id;
     uint32_t kernel_return_value;
@@ -424,7 +597,8 @@ inline int32_t bingo_hw_offload_manager(){
         // Using CSR to read the ready queue
         // 1. Blocking read
         BINGO_TRACE_MARKER(BINGO_TRACE_MGR_GET_READY_START);
-        cur_global_task_id = read_bingo_hw_manager_ready_queue();
+        raw_ready_word = read_bingo_hw_manager_ready_queue();
+        cur_global_task_id = raw_ready_word & BINGO_READY_TASK_ID_MASK;
         BINGO_TRACE_MARKER(BINGO_TRACE_MGR_GET_READY_END);
 
         BINGO_TRACE_MARKER(BINGO_TRACE_MGR_PREP_START);
@@ -453,6 +627,20 @@ inline int32_t bingo_hw_offload_manager(){
                cur_global_task_id);
         // 3. Execute the function
         BINGO_TRACE_MARKER(BINGO_TRACE_MGR_RUN_KERNEL_START);
+#if BINGO_GEMM_NODE_RECOVERY
+        if (raw_ready_word & BINGO_READY_GEMM_REC_EN) {
+            uint32_t rec_phase = (raw_ready_word >> BINGO_READY_GEMM_REC_PHASE_SHIFT) &
+                                 BINGO_READY_GEMM_REC_PHASE_MASK;
+            uint32_t rec_skip_a = (raw_ready_word & BINGO_READY_GEMM_REC_SKIP_A) != 0;
+            uint32_t rec_fwd_out = (raw_ready_word & BINGO_READY_GEMM_REC_FWD_OUT) != 0;
+            write_bingo_hw_manager_heartbeat(1);
+            kernel_return_value = bingo_gemm_recovery_exec(
+                rec_phase, rec_skip_a, rec_fwd_out, cur_kernel_ptr, cur_arg_ptr);
+            write_bingo_hw_manager_heartbeat(1);
+            asm volatile("fence rw, rw" ::: "memory");
+        } else
+#endif
+        {
 #if BINGO_TEST_CFG
         if ((fault_cluster == UINT32_MAX || snrt_cluster_idx() == fault_cluster) &&
             (fault_core == UINT32_MAX || snrt_cluster_core_idx() == fault_core)) {
@@ -518,6 +706,7 @@ inline int32_t bingo_hw_offload_manager(){
 #endif
         // End-of-task beat before done (covers kernels that never poll in a wait loop).
         write_bingo_hw_manager_heartbeat(1);
+        }
         BINGO_TRACE_MARKER(BINGO_TRACE_MGR_RUN_KERNEL_END);
 
         // 4. Write the Done queue to notify the bingo hw scheduler

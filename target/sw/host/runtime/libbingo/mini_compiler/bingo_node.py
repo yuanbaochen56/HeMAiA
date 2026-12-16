@@ -50,6 +50,11 @@ class BingoNode(metaclass=ABCMeta):
         self._cond_exec_en: bool = False
         self._cond_exec_group_id: int = 0
         self._cond_exec_invert: bool = False
+        # Hardware GEMM node recovery metadata (packed into cond_exec_group_id[2:0]
+        # when cond_exec_en is False on unconditional overwrite-only GEMMs).
+        self.gemm_recoverable: bool = False
+        self.gemm_fwd_out: bool = False
+        self.gemm_fwd_in: bool = False
         # CERF groups this gating node writes on completion
         self._cerf_write_groups: list[int] = []
         # Set by compiler for auto-inserted gating nodes: points to predecessor

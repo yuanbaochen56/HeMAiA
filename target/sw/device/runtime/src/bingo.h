@@ -378,8 +378,8 @@ inline void bingo_hw_offload_init() {
 #if BINGO_GEMM_NODE_RECOVERY
         {
             bingo_hw_offload_unit_t *u = get_bingo_hw_offload_unit();
-            uint32_t pool_ptr = readw(quad_ctrl_bingo_gemm_first_addr());
-            uint32_t pool_cnt = readw(quad_ctrl_bingo_gemm_second_addr());
+            uint32_t pool_ptr = readw(quad_ctrl_bingo_gemm_pool_ptr_addr());
+            uint32_t pool_cnt = readw(quad_ctrl_bingo_gemm_pool_cnt_addr());
             uint32_t cl = snrt_cluster_idx();
             if (pool_ptr != 0 && cl < pool_cnt) {
                 const volatile bingo_gemm_rec_pool_t *p =

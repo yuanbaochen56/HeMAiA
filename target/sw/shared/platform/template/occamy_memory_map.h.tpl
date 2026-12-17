@@ -356,11 +356,11 @@ inline uintptr_t quad_ctrl_bingo_wd_budget_addr(){
 inline uintptr_t quad_ctrl_bingo_gemm_slots_addr(){
     return QUAD_AXI_LITE_NARROW_PERIPHERALS_BASE_ADDR + OCCAMY_QUAD_PERIPH_BINGO_GEMM_SLOTS_REG_OFFSET;
 }
-inline uintptr_t quad_ctrl_bingo_gemm_first_addr(){
-    return QUAD_AXI_LITE_NARROW_PERIPHERALS_BASE_ADDR + OCCAMY_QUAD_PERIPH_BINGO_GEMM_FIRST_REG_OFFSET;
+inline uintptr_t quad_ctrl_bingo_gemm_pool_ptr_addr(){
+    return QUAD_AXI_LITE_NARROW_PERIPHERALS_BASE_ADDR + OCCAMY_QUAD_PERIPH_BINGO_GEMM_POOL_PTR_REG_OFFSET;
 }
-inline uintptr_t quad_ctrl_bingo_gemm_second_addr(){
-    return QUAD_AXI_LITE_NARROW_PERIPHERALS_BASE_ADDR + OCCAMY_QUAD_PERIPH_BINGO_GEMM_SECOND_REG_OFFSET;
+inline uintptr_t quad_ctrl_bingo_gemm_pool_cnt_addr(){
+    return QUAD_AXI_LITE_NARROW_PERIPHERALS_BASE_ADDR + OCCAMY_QUAD_PERIPH_BINGO_GEMM_POOL_CNT_REG_OFFSET;
 }
 inline uintptr_t quad_ctrl_bingo_sub_spare_addr(){
     return QUAD_AXI_LITE_NARROW_PERIPHERALS_BASE_ADDR + OCCAMY_QUAD_PERIPH_BINGO_SUB_SPARE_REG_OFFSET;

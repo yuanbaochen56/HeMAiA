@@ -631,7 +631,7 @@ void bingo_sub_spare_set(uint32_t cluster_mask);
 // Install GEMM recovery control flags and per-cluster scratch pool table before launch.
 #if BINGO_GEMM_NODE_RECOVERY
 #include "bingo_gemm_recovery_defs.h"
-void bingo_gemm_recovery_set(uint32_t slots, uint32_t first, uint32_t second);
+void bingo_gemm_recovery_set(uint32_t slots, uint32_t pool_ptr, uint32_t pool_cnt);
 #endif
 // Substitute choice (BINGO_SUB_PART, all ones = one partition): four bits per
 // cluster (cluster c at [4c+3:4c]), the partitions it belongs to; a core of

@@ -28,7 +28,7 @@
 #define BINGO_GEMM_REC_PHASE_COPY_D      3u
 
 // Per-cluster fixed O(1) L1 scratch pool descriptor allocated by the host and
-// passed to the clusters via BINGO_GEMM_FIRST (pointer) and BINGO_GEMM_SECOND
+// passed to the clusters via BINGO_GEMM_POOL_PTR (pointer) and BINGO_GEMM_POOL_CNT
 // (cluster count).
 typedef struct {
     uint32_t act_buf[2]; // Two ping-pong L1 scratch buffers (each >= max(A, D))

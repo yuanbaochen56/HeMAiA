@@ -74,8 +74,6 @@ module occamy_quad_periph import occamy_quad_periph_reg_pkg::*; #(
   output logic [31:0] bingo_hw_manager_wd_budget_o,
   // Substitute choice: spare clusters (BINGO_SUB_SPARE), partitions (BINGO_SUB_PART)
   output logic [31:0] bingo_gemm_slots_o,
-  output logic [31:0] bingo_gemm_first_o,
-  output logic [31:0] bingo_gemm_second_o,
   output logic [31:0] bingo_hw_manager_sub_spare_o,
   output logic [31:0] bingo_hw_manager_sub_part_o,
   output reg_data_t   bingo_hw_manager_risk_clear_o,
@@ -200,8 +198,6 @@ module occamy_quad_periph import occamy_quad_periph_reg_pkg::*; #(
       entry:      reg2hw.bingo_wd_est.entry.q
   };
   assign bingo_gemm_slots_o = reg2hw.bingo_gemm_slots.q;
-  assign bingo_gemm_first_o = reg2hw.bingo_gemm_first.q;
-  assign bingo_gemm_second_o = reg2hw.bingo_gemm_second.q;
   assign bingo_hw_manager_sub_spare_o = reg2hw.bingo_sub_spare.q;
   assign bingo_hw_manager_sub_part_o  = reg2hw.bingo_sub_part.q;
   assign bingo_hw_manager_wd_budget_o = bingo_hw_manager_pkg::wd_budget_csr_t'{

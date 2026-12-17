@@ -808,7 +808,7 @@ uint32_t bingo_c6_sw_cerf_evt(void) { return 0; }
 #endif
 
 #if BINGO_GEMM_NODE_RECOVERY
-static uint32_t gemm_slots, gemm_first, gemm_second;
+static uint32_t gemm_slots, gemm_pool_ptr, gemm_pool_cnt;
 static void bingo_gemm_recovery_install(void);
 #endif
 
@@ -1039,10 +1039,10 @@ void bingo_wd_budget_set(uint32_t ctrl) {
     asm volatile("fence" ::: "memory");
 }
 #if BINGO_GEMM_NODE_RECOVERY
-void bingo_gemm_recovery_set(uint32_t slots, uint32_t first, uint32_t second) {
+void bingo_gemm_recovery_set(uint32_t slots, uint32_t pool_ptr, uint32_t pool_cnt) {
     gemm_slots = slots;
-    gemm_first = first;
-    gemm_second = second;
+    gemm_pool_ptr = pool_ptr;
+    gemm_pool_cnt = pool_cnt;
 }
 
 // Consume the configuration before the first task descriptor can be fetched.
@@ -1052,13 +1052,13 @@ static void bingo_gemm_recovery_install(void) {
     if (bingo_test_cfg_user(0) & 1u) slots &= ~(1u << 30);  // require full copies
 #endif
     writew(0, chiplet_addr_transform(quad_ctrl_bingo_gemm_slots_addr()));
-    writew(gemm_first, chiplet_addr_transform(quad_ctrl_bingo_gemm_first_addr()));
-    writew(gemm_second, chiplet_addr_transform(quad_ctrl_bingo_gemm_second_addr()));
+    writew(gemm_pool_ptr, chiplet_addr_transform(quad_ctrl_bingo_gemm_pool_ptr_addr()));
+    writew(gemm_pool_cnt, chiplet_addr_transform(quad_ctrl_bingo_gemm_pool_cnt_addr()));
     asm volatile("fence iorw, iorw" ::: "memory");
     writew(slots, chiplet_addr_transform(quad_ctrl_bingo_gemm_slots_addr()));
     gemm_slots = 0;
-    gemm_first = 0;
-    gemm_second = 0;
+    gemm_pool_ptr = 0;
+    gemm_pool_cnt = 0;
 }
 #endif
 

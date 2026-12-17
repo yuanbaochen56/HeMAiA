@@ -762,19 +762,19 @@
       ]
     },
     { name: "BINGO_GEMM_SLOTS",
-      desc: "Enable (31), forward private D1 (30), spare DMA (23:16), spare GEMM (15:8), home GEMM (7:0).",
+      desc: "Enable (31), forward private intermediate (30), pin explicit slots (29), optional pinned DMA (23:16), spare GEMM (15:8), home GEMM (7:0).",
       swaccess: "rw", hwaccess: "hro",
-      fields: [{ bits: "31:0", name: "VALUE", resval: "0", desc: "Enable, forwarding policy and the three physical slots." }]
+      fields: [{ bits: "31:0", name: "VALUE", resval: "0", desc: "Enable, forwarding/pin policy and optional pinned physical slots." }]
     },
-    { name: "BINGO_GEMM_FIRST",
-      desc: "First parent GID (11:0) and first of four child GIDs (27:16).",
-      swaccess: "rw", hwaccess: "hro",
-      fields: [{ bits: "31:0", name: "VALUE", resval: "0", desc: "First parent and child GIDs." }]
+    { name: "BINGO_GEMM_POOL_PTR",
+      desc: "Base address of the per-cluster bingo_gemm_rec_pool_t scratch pool table (SW host-to-device metadata).",
+      swaccess: "rw", hwaccess: "none",
+      fields: [{ bits: "31:0", name: "VALUE", resval: "0", desc: "L3 address of the per-cluster scratch pool descriptor array." }]
     },
-    { name: "BINGO_GEMM_SECOND",
-      desc: "Second parent GID (11:0) and first of four child GIDs (27:16).",
-      swaccess: "rw", hwaccess: "hro",
-      fields: [{ bits: "31:0", name: "VALUE", resval: "0", desc: "Second parent and child GIDs." }]
+    { name: "BINGO_GEMM_POOL_CNT",
+      desc: "Number of cluster entries in the bingo_gemm_rec_pool_t scratch pool table (SW host-to-device metadata).",
+      swaccess: "rw", hwaccess: "none",
+      fields: [{ bits: "31:0", name: "VALUE", resval: "0", desc: "Cluster entry count in the scratch pool descriptor array." }]
     },
   ]
 }

@@ -240,7 +240,7 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
     def _device_table_nodes(self):
         return sorted(self.node_list, key=lambda node: node.node_id)
 
-    def _node_no_replay(self, node: BingoNode) -> bool:
+    def _node_non_idempotent(self, node: BingoNode) -> bool:
         """Resolve opt-in/automatic protection without changing the node's override."""
         host = (self.core_type_ids.get(
             (node.assigned_cluster_id, node.assigned_core_id)) == 0
@@ -1409,7 +1409,7 @@ class BingoDFG(DiGraphWrapper[BingoNode]):
                 mask |= 1 << core_id
             return mask
 
-        task_type_map = {"normal": 3 if self._node_no_replay(node) else 0, "dummy": 1, "gating": 2}
+        task_type_map = {"normal": 3 if self._node_non_idempotent(node) else 0, "dummy": 1, "gating": 2}
         task_type = task_type_map.get(node.node_type, 0)
         cond_group = node.cond_exec_group_id
         if getattr(node, "gemm_recoverable", False):

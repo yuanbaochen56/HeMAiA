@@ -52,12 +52,12 @@ class ReplaySafetyTests(unittest.TestCase):
         with warnings.catch_warnings(record=True) as emitted:
             warnings.simplefilter("always")
             for node in (first, first, second, second, first):
-                self.assertFalse(g._node_no_replay(node))
+                self.assertFalse(g._node_non_idempotent(node))
                 g.bingo_pack_node(node)
         self.assertEqual(len(emitted), 2)
         self.assertTrue(all("unsafe replay" in str(w.message) for w in emitted))
         with self.assertWarns(UserWarning):
-            graph(allow_unsafe_replay=True)._node_no_replay(first)
+            graph(allow_unsafe_replay=True)._node_non_idempotent(first)
 
     def test_add_overlap_either_input_and_disjoint(self):
         shared = BingoMemAlloc("shared", 64)
@@ -74,7 +74,7 @@ class ReplaySafetyTests(unittest.TestCase):
         for a, b, c, expected in cases:
             with self.subTest(a=a, b=b, c=c):
                 n = task(SnaxBingoKernelInt32AddArgs(a, b, c, 4))
-                self.assertEqual(graph()._node_no_replay(n), expected)
+                self.assertEqual(graph()._node_non_idempotent(n), expected)
 
     def test_copy_regions_match_emitted_addresses(self):
         shared = BingoMemAlloc("shared", 64, offset=8)
@@ -89,7 +89,7 @@ class ReplaySafetyTests(unittest.TestCase):
         ]
         for src, dst, expected in cases:
             with self.subTest(src=src, dst=dst):
-                self.assertEqual(graph()._node_no_replay(copy(src, dst)), expected)
+                self.assertEqual(graph()._node_non_idempotent(copy(src, dst)), expected)
 
     def test_gemm_full_minimal_and_wrapper_families(self):
         for accum in (0, 1, 2):
@@ -107,34 +107,34 @@ class ReplaySafetyTests(unittest.TestCase):
                     "__snax_bingo_kernel_gemm_full" if isinstance(
                         args, SnaxBingoKernelGemmFullArgs) else "__snax_bingo_kernel_gemm_minimal")
                 with self.subTest(args=type(args).__name__, accum=accum):
-                    self.assertEqual(graph()._node_no_replay(task(args, kernel, 0)), accum != 0)
+                    self.assertEqual(graph()._node_non_idempotent(task(args, kernel, 0)), accum != 0)
 
     def test_unknown_kernel_and_unresolvable_minimal_are_opt_in(self):
         g = graph()
         n = task(SnaxBingoKernelInt32AddArgs(0, 0, 0, 4), "__unknown")
-        self.assertFalse(g._node_no_replay(n))
+        self.assertFalse(g._node_non_idempotent(n))
         n.non_idempotent = True
-        self.assertTrue(g._node_no_replay(n))
-        self.assertFalse(g._node_no_replay(task(
+        self.assertTrue(g._node_non_idempotent(n))
+        self.assertFalse(g._node_non_idempotent(task(
             SnaxBingoKernelGemmMinimalArgs(0, 0, 0, 0),
             "__snax_bingo_kernel_gemm_minimal", 0)))
 
     def test_override_precedence_and_unsafe_false(self):
         shared = BingoMemAlloc("x", 32)
         n = copy(shared, shared)
-        self.assertTrue(graph()._node_no_replay(n))
+        self.assertTrue(graph()._node_non_idempotent(n))
         n.non_idempotent = True
-        self.assertTrue(graph()._node_no_replay(n))
+        self.assertTrue(graph()._node_non_idempotent(n))
         n.non_idempotent = False
         with self.assertRaisesRegex(ValueError, "unsafe replay"):
-            graph()._node_no_replay(n)
+            graph()._node_non_idempotent(n)
         with self.assertWarnsRegex(UserWarning, "unsafe replay"):
-            self.assertFalse(graph(allow_unsafe_replay=True)._node_no_replay(n))
+            self.assertFalse(graph(allow_unsafe_replay=True)._node_non_idempotent(n))
         safe = copy(shared, BingoMemAlloc("other", 32))
         safe.non_idempotent = False
-        self.assertFalse(graph()._node_no_replay(safe))
+        self.assertFalse(graph()._node_non_idempotent(safe))
         safe.non_idempotent = True
-        self.assertTrue(graph()._node_no_replay(safe))
+        self.assertTrue(graph()._node_non_idempotent(safe))
 
     def test_excluded_nodes_never_marked(self):
         for kind, core, kernel, encoded in [

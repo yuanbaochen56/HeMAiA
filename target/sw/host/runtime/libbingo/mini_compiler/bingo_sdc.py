@@ -62,7 +62,7 @@ class DmrSupport:
             output, size, output_field = node.kernel_args.c_addr, 4 * node.kernel_args.num_elements, "c_addr"
         else:
             raise ValueError(f"DMR kernel/args not whitelisted: {node.kernel_name}")
-        if self._node_no_replay(node):
+        if self._node_non_idempotent(node):
             raise ValueError("DMR cannot duplicate a non-idempotent task (A4)")
         if type(size) is not int or not 0 < size <= 0xFFFFFFFF:
             raise ValueError("DMR output length must be a positive uint32 byte count")
